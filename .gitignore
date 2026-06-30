@@ -1,0 +1,15 @@
+.vs/
+bin/
+obj/
+*.user
+*.suo
+*.cache
+*.log
+
+.env
+*.key
+*.pem
+*.p12
+*.zip
+*.7z
+*.rar
