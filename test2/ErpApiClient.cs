@@ -1,0 +1,428 @@
+using System;
+using System.Collections.Generic;
+using System.Net.Http;
+using System.Text;
+using System.Text.Json;
+using System.Text.Json.Serialization;
+using System.Threading.Tasks;
+
+namespace label_program
+{
+    /// <summary>
+    /// 새 ERP(NestJS) 라벨 장비 API 클라이언트.
+    /// 레거시 MySQL(erp/erp2) 직접 접속을 대체한다. 로컬 캐시(local)와 인쇄/폼 로직은 그대로 두고,
+    /// (1) 작업지시 동기화(SyncWorkOrders)와 (2) 발급 write-back(IssueLabel)만 이 클라이언트로 보낸다.
+    ///
+    /// 인증: 로그인 없음 — body.apiKey(LABEL_DEVICE_API_KEY) 자체 인증(출고 스캔/PDA 와 동일 패턴).
+    /// 바코드: C# 이 만든 34자리를 그대로 전송 → 서버가 verbatim 저장(포맷 통일).
+    /// 이중기록 없음: 한 번의 호출로 새 ERP 한 곳에만 기록.
+    /// </summary>
+    internal static class ErpApiClient
+    {
+        // ── 설정 (권장: database_set.xml 에 넣고 Program.cs 부팅 때 SetConfig 로 주입) ──
+        // 예) <ErpApi Server="http://192.168.0.10:3001" Key="라벨키" />
+        private static string BaseUrl = "http://localhost:3001";
+        private static string ApiKey = "dev-label-key-change-me";
+
+        public static void SetConfig(string baseUrl, string apiKey)
+        {
+            if (!string.IsNullOrWhiteSpace(baseUrl)) BaseUrl = baseUrl.TrimEnd('/');
+            if (!string.IsNullOrWhiteSpace(apiKey)) ApiKey = apiKey;
+        }
+
+        // ★★★ 확인 필요 — com_type(1/2) → 새 ERP company_id ★★★
+        //   company_id "poom"  = 주식회사법인 품
+        //   company_id "jusik" = 농업회사법인 품
+        // 아래 매핑이 맞는지 반드시 확정할 것(돈/재고 귀속이 여기서 갈림). 틀리면 이 두 줄만 교체.
+        private static readonly Dictionary<string, string> CompanyByComType =
+            new Dictionary<string, string>
+            {
+                { "1", "poom" },   // com_type 1
+                { "2", "jusik" }   // com_type 2
+            };
+
+        public static string ResolveCompanyId(string comType)
+        {
+            return CompanyByComType.TryGetValue(comType ?? "", out var id) ? id : "poom";
+        }
+
+        private static readonly HttpClient Http =
+            new HttpClient { Timeout = TimeSpan.FromSeconds(20) };
+
+        private static readonly JsonSerializerOptions JsonOpts = new JsonSerializerOptions
+        {
+            PropertyNameCaseInsensitive = true,
+            DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull
+        };
+
+        /// <summary>
+        /// 작업지시 동기화 — 라벨 PC 로컬 캐시 적재 + 발급에 쓸 신규 id(RawMeatRecordId) 확보.
+        /// productionDate: "yyyy-MM-dd"(선택), branchId: 지점 필터(선택, prod_area 매핑).
+        /// </summary>
+        public static async Task<List<WorkOrderDto>> SyncWorkOrdersAsync(
+            string comType, string productionDate = null, int? branchId = null, int limit = 1000)
+        {
+            var body = new
+            {
+                apiKey = ApiKey,
+                companyId = ResolveCompanyId(comType),
+                productionDate,
+                branchId,
+                limit
+            };
+            var text = await PostAsync("/produce/label-device/work-orders", body);
+            var parsed = JsonSerializer.Deserialize<WorkOrderResponse>(text, JsonOpts);
+            return parsed?.WorkOrders ?? new List<WorkOrderDto>();
+        }
+
+        /// <summary>
+        /// 라벨 발급 — 장비가 만든 34자리 바코드를 그대로 저장. 작업지시(RawMeatRecordId) 링크 필수.
+        /// 같은 바코드 재전송 시 서버가 멱등 처리(Deduplicated=true)라 오프라인 재전송이 안전하다.
+        /// </summary>
+        public static async Task<IssueResultDto> IssueLabelAsync(IssueRequest req)
+        {
+            if (req.Barcode == null || req.Barcode.Length != 34)
+                throw new ArgumentException("barcode must be 34 characters");
+
+            var body = new
+            {
+                apiKey = ApiKey,
+                companyId = ResolveCompanyId(req.ComType),
+                barcode = req.Barcode,
+                rawMeatRecordId = req.RawMeatRecordId,
+                productCode = req.ProductCode,
+                weightKg = req.WeightKg,
+                producedDate = req.ProducedDate,   // "yyyy-MM-dd"
+                plantId = req.PlantId,
+                processorCompanyId = req.ProcessorCompanyId, // 내부임가공(자매사 가공) 시만, 아니면 null
+                bGradeFlag = req.BGradeFlag,
+                byproductFlag = req.ByproductFlag,
+                issuedBy = req.IssuedBy,
+                // 발급 시점 스냅샷(레거시 mc_production 대응)
+                shelfLifeDays = req.ShelfLifeDays,             // prod_period
+                expirationDate = req.ExpirationDate,           // prod_expiration_date "yyyy-MM-dd"
+                productReportCode = req.ProductReportCode,     // pro_label_code
+                provisionalUnitCost = req.ProvisionalUnitCost, // prod_punitcost(제품마스터 유래, 임시)
+                ageMonths = req.AgeMonths,                      // prod_age
+                counterpartyCode = req.CounterpartyCode,        // co_code(농가 거래처코드)
+                carcassNo = req.CarcassNo                        // prod_dnum(도체번호)
+            };
+            var text = await PostAsync("/produce/label-device/issue", body);
+            return JsonSerializer.Deserialize<IssueResultDto>(text, JsonOpts);
+        }
+
+        /// <summary>제품 마스터 동기화 — 발급 제품 선택 목록. 로컬 mc_product 캐시 적재용. (레거시 CopyProductData 대체)</summary>
+        public static async Task<List<ProductDto>> SyncProductsAsync(string comType)
+        {
+            var body = new { apiKey = ApiKey, companyId = ResolveCompanyId(comType) };
+            var text = await PostAsync("/produce/label-device/products", body);
+            var parsed = JsonSerializer.Deserialize<ProductsResponse>(text, JsonOpts);
+            return parsed?.Products ?? new List<ProductDto>();
+        }
+
+        /// <summary>
+        /// 중량수정 동기화 — 선택 생산일(producedDate "yyyy-MM-dd")에 생산된 재고 중 중량이 수정된 건의
+        /// (바코드, 현재중량)을 받는다. producedDate 는 '달력의 생산/작업일자'(production_stock.produced_date)이며,
+        /// 수정 발생일(processing.changed_at)이 아니다 — 서버가 production_stock 과 조인해 판정한다.
+        /// </summary>
+        public static async Task<List<WeightEditDto>> SyncWeightEditsAsync(string comType, string producedDate)
+        {
+            var body = new { apiKey = ApiKey, companyId = ResolveCompanyId(comType), producedDate };
+            var text = await PostAsync("/produce/label-device/weight-edits", body);
+            var parsed = JsonSerializer.Deserialize<WeightEditsResponse>(text, JsonOpts);
+            return parsed?.WeightEdits ?? new List<WeightEditDto>();
+        }
+
+        /// <summary>품목보고번호 동기화 — (제품코드,가공장)별 보고번호. 발급 시 조회 원천.</summary>
+        public static async Task<List<ReportNumberDto>> SyncReportNumbersAsync(string comType)
+        {
+            var body = new { apiKey = ApiKey, companyId = ResolveCompanyId(comType) };
+            var text = await PostAsync("/produce/label-device/report-numbers", body);
+            var parsed = JsonSerializer.Deserialize<ReportNumbersResponse>(text, JsonOpts);
+            return parsed?.ReportNumbers ?? new List<ReportNumberDto>();
+        }
+
+        /// <summary>무항생·친환경 인증 동기화 — 회사×도축장별 인증정보(인쇄용).</summary>
+        public static async Task<List<EcoCertificationDto>> SyncEcoCertificationsAsync(string comType)
+        {
+            var body = new { apiKey = ApiKey, companyId = ResolveCompanyId(comType) };
+            var text = await PostAsync("/produce/label-device/eco-certifications", body);
+            var parsed = JsonSerializer.Deserialize<EcoCertificationsResponse>(text, JsonOpts);
+            return parsed?.EcoCertifications ?? new List<EcoCertificationDto>();
+        }
+
+        /// <summary>생산예약(요청제품) 동기화 — 선택 생산일의 요청 부위+보관형태. 부위 버튼 '일반색' 대상에 합류.</summary>
+        public static async Task<List<ReservationDto>> SyncReservationsAsync(string comType, string productionDate)
+        {
+            var body = new { apiKey = ApiKey, companyId = ResolveCompanyId(comType), productionDate };
+            var text = await PostAsync("/produce/label-device/reservations", body);
+            var parsed = JsonSerializer.Deserialize<ReservationsResponse>(text, JsonOpts);
+            return parsed?.Reservations ?? new List<ReservationDto>();
+        }
+
+        /// <summary>기본생산 부위 스펙 동기화 — 회사×지점×등급의 '생산할 부위'+보관형태. 부위 버튼 회색 판정용.</summary>
+        public static async Task<List<BasicPartDto>> SyncBasicPartsAsync(string comType)
+        {
+            var body = new { apiKey = ApiKey, companyId = ResolveCompanyId(comType) };
+            var text = await PostAsync("/produce/label-device/basic-parts", body);
+            var parsed = JsonSerializer.Deserialize<BasicPartsResponse>(text, JsonOpts);
+            return parsed?.BasicParts ?? new List<BasicPartDto>();
+        }
+
+        /// <summary>마스터(지점/작업장/도축장) 동기화 — new_erp 마스터 채움(인쇄/표시용 이름).</summary>
+        public static async Task<MastersDto> SyncMastersAsync(string comType)
+        {
+            var body = new { apiKey = ApiKey, companyId = ResolveCompanyId(comType) };
+            var text = await PostAsync("/produce/label-device/masters", body);
+            return JsonSerializer.Deserialize<MastersDto>(text, JsonOpts) ?? new MastersDto();
+        }
+
+        /// <summary>냉동전환 — 바코드로 대상 재고를 '냉동변환'으로. (레거시 mc_production_conversion 대체)</summary>
+        public static async Task<ConvertFrozenResultDto> ConvertFrozenAsync(string comType, string barcode)
+        {
+            var body = new { apiKey = ApiKey, companyId = ResolveCompanyId(comType), barcode };
+            var text = await PostAsync("/produce/label-device/convert-frozen", body);
+            return JsonSerializer.Deserialize<ConvertFrozenResultDto>(text, JsonOpts);
+        }
+
+        /// <summary>라벨 삭제(오발급 회수) — 바코드 기준, 멱등. (레거시 delflag + mc_productiondelete 대체)</summary>
+        public static async Task<DeleteResultDto> DeleteLabelAsync(string comType, string barcode, string deleteReason = null, string issuedBy = null)
+        {
+            var body = new { apiKey = ApiKey, companyId = ResolveCompanyId(comType), barcode, deleteReason, issuedBy };
+            var text = await PostAsync("/produce/label-device/delete", body);
+            return JsonSerializer.Deserialize<DeleteResultDto>(text, JsonOpts);
+        }
+
+        private static async Task<string> PostAsync(string path, object body)
+        {
+            var json = JsonSerializer.Serialize(body, JsonOpts);
+            using (var content = new StringContent(json, Encoding.UTF8, "application/json"))
+            using (var resp = await Http.PostAsync(BaseUrl + path, content).ConfigureAwait(false))
+            {
+                var text = await resp.Content.ReadAsStringAsync().ConfigureAwait(false);
+                if (!resp.IsSuccessStatusCode)
+                    throw new ErpApiException((int)resp.StatusCode, text);
+                return text;
+            }
+        }
+    }
+
+    /// <summary>ERP API 호출 실패(비 2xx). StatusCode=401 이면 apiKey 문제, 4xx 는 요청/데이터 문제.</summary>
+    internal class ErpApiException : Exception
+    {
+        public int StatusCode { get; }
+        public string ResponseBody { get; }
+        public ErpApiException(int statusCode, string body)
+            : base($"ERP API {statusCode}: {body}")
+        {
+            StatusCode = statusCode;
+            ResponseBody = body;
+        }
+    }
+
+    // ── 발급 요청(레거시 필드 → 신규 모델 매핑은 호출부에서 채운다) ──
+    internal class IssueRequest
+    {
+        public string ComType { get; set; }          // GlobalVariables.com_type ("1"/"2")
+        public string Barcode { get; set; }           // C# 이 만든 34자리(그대로)
+        public int RawMeatRecordId { get; set; }      // 동기화로 받은 작업지시 id (WorkOrderDto.RawMeatRecordId)
+        public string ProductCode { get; set; }       // pro_code(생산품 코드)
+        public string WeightKg { get; set; }          // 중량(문자/숫자 모두 허용)
+        public string ProducedDate { get; set; }      // "yyyy-MM-dd"
+        public int PlantId { get; set; }              // 동기화 작업지시의 PlantId 사용 권장
+        public string ProcessorCompanyId { get; set; } // 내부임가공 아니면 null
+        public bool? BGradeFlag { get; set; }
+        public bool? ByproductFlag { get; set; }
+        public string IssuedBy { get; set; }          // 로그인 없음 — 작업자/장비명 표기(선택)
+        // ── 발급 시점 스냅샷(레거시 mc_production 대응) ──
+        public int? ShelfLifeDays { get; set; }        // prod_period(유통기한 일수)
+        public string ExpirationDate { get; set; }     // prod_expiration_date "yyyy-MM-dd"
+        public string ProductReportCode { get; set; }  // pro_label_code(품목보고번호)
+        public decimal? ProvisionalUnitCost { get; set; } // prod_punitcost(제품마스터 유래, 임시원가)
+        public int? AgeMonths { get; set; }            // prod_age(월령)
+        public string CounterpartyCode { get; set; }   // co_code(농가 거래처코드) → counterparty_legacy_code
+        public string CarcassNo { get; set; }          // prod_dnum(도체번호) → carcass_no
+    }
+
+    // ── 응답 DTO (camelCase JSON ↔ PascalCase, PropertyNameCaseInsensitive) ──
+    internal class WorkOrderResponse
+    {
+        public bool Success { get; set; }
+        public List<WorkOrderDto> WorkOrders { get; set; }
+    }
+
+    internal class WorkOrderDto
+    {
+        public int RawMeatRecordId { get; set; }   // ★ 발급 시 IssueRequest.RawMeatRecordId 로 되돌려 보냄
+        public string CompanyId { get; set; }
+        public string TraceNumber { get; set; }
+        public string CarcassNumber { get; set; }
+        public string ProductName { get; set; }
+        public string Grade { get; set; }
+        public string Gender { get; set; }
+        public string FarmerName { get; set; }
+        public string BuyerCode { get; set; }              // ★ 바코드 co_code2 원천
+        public string BuyerName { get; set; }
+        public string CounterpartyCompanyId { get; set; }
+        public string SlaughterHouse { get; set; }
+        public decimal? ColdWeight { get; set; }
+        public decimal? LiveWeight { get; set; }
+        public int? MonthsOfAge { get; set; }
+        public string YieldGrade { get; set; }
+        public string Marbling { get; set; }
+        public string MeatColor { get; set; }
+        public string Texture { get; set; }
+        public string Maturity { get; set; }
+        public bool IsEcoFriendly { get; set; }
+        public string SlaughterDate { get; set; }
+        public string JudgeDate { get; set; }
+        public string ProductionDate { get; set; }
+        public string WorkMethod { get; set; }
+        public string WorkSpec { get; set; }
+        public string OrderStatus { get; set; }
+        public int? BranchId { get; set; }
+        public int? PlantId { get; set; }
+    }
+
+    internal class IssueResultDto
+    {
+        public bool Success { get; set; }
+        public int LabelId { get; set; }
+        public int StockItemId { get; set; }
+        public string Barcode { get; set; }
+        public bool Deduplicated { get; set; }   // true = 같은 바코드가 이미 있어 재발급 없이 기존 건
+    }
+
+    internal class ProductsResponse
+    {
+        public bool Success { get; set; }
+        public List<ProductDto> Products { get; set; }
+    }
+
+    internal class WeightEditsResponse
+    {
+        public bool Success { get; set; }
+        public List<WeightEditDto> WeightEdits { get; set; } = new List<WeightEditDto>();
+    }
+    internal class WeightEditDto
+    {
+        public string Barcode { get; set; }
+        public decimal WeightKg { get; set; }   // 현재(최신 보정) 중량
+        public string ProducedDate { get; set; } // "yyyy-MM-dd"
+    }
+
+    internal class ReportNumbersResponse
+    {
+        public bool Success { get; set; }
+        public List<ReportNumberDto> ReportNumbers { get; set; } = new List<ReportNumberDto>();
+    }
+    internal class ReportNumberDto
+    {
+        public string ProductCode { get; set; }
+        public int? PlantId { get; set; }
+        public string FaCode { get; set; }
+        public int? MmNo { get; set; }
+        public string ReportNumber { get; set; }
+    }
+    internal class EcoCertificationsResponse
+    {
+        public bool Success { get; set; }
+        public List<EcoCertificationDto> EcoCertifications { get; set; } = new List<EcoCertificationDto>();
+    }
+    internal class EcoCertificationDto
+    {
+        public int? SlaughterHouseId { get; set; }
+        public string SlaughterHouseName { get; set; }
+        public string ProducerName { get; set; }
+        public string Address { get; set; }
+        public string CertNumber { get; set; }
+        public string CertItem { get; set; }
+    }
+
+    internal class MastersDto
+    {
+        public bool Success { get; set; }
+        public List<BranchDto> Branches { get; set; } = new List<BranchDto>();
+        public List<PlantDto> Plants { get; set; } = new List<PlantDto>();
+        public List<SlaughterHouseDto> SlaughterHouses { get; set; } = new List<SlaughterHouseDto>();
+    }
+    internal class BranchDto {
+        public int Id { get; set; } public string CompanyId { get; set; } public string Name { get; set; }
+        public string Code { get; set; } public string Address { get; set; }
+        public string GoodsflowCenterCode { get; set; } public int SortOrder { get; set; } public bool IsActive { get; set; }
+    }
+    internal class PlantDto {
+        public int Id { get; set; } public string CompanyId { get; set; } public int BranchId { get; set; }
+        public string Name { get; set; } public string BusinessNumber { get; set; } public string Address { get; set; }
+        public int SortOrder { get; set; } public bool IsActive { get; set; }
+    }
+    internal class SlaughterHouseDto {
+        public int Id { get; set; } public string CompanyId { get; set; } public string Name { get; set; }
+        public string BusinessNumber { get; set; } public string Address { get; set; }
+        public int SortOrder { get; set; } public bool IsActive { get; set; }
+    }
+
+    internal class ProductDto
+    {
+        public string ProductTypeCode { get; set; }   // pro_code
+        public string Name { get; set; }               // pro_name
+        public string PartCode { get; set; }           // 부위코드(기본생산 스펙 대조용)
+        public string PartName { get; set; }
+        public string GradeCode { get; set; }
+        public string GradeLabel { get; set; }
+        public string LivestockType { get; set; }
+        public string LivestockKind { get; set; }
+        public string StorageType { get; set; }
+        public string StandardCode { get; set; }
+        public string StandardName { get; set; }
+        public decimal? MinWeightKg { get; set; }
+        public decimal? MaxWeightKg { get; set; }
+        public int? ProductionQuantity { get; set; }
+        public decimal? DeductionWeightKg { get; set; } // 부위 공제중량(현재 라벨 중량계산엔 미적용, 참고용)
+        public int? ShelfLifeDays { get; set; }         // 소비기한 일수(유통기한 기간 마스터). 미지정이면 null
+        public int? SortOrder { get; set; }
+        public decimal? LatestUnitCost { get; set; }  // 발급 임시원가 원천(원가 미적재면 null)
+    }
+
+    internal class BasicPartsResponse
+    {
+        public bool Success { get; set; }
+        public List<BasicPartDto> BasicParts { get; set; } = new List<BasicPartDto>();
+    }
+    internal class BasicPartDto
+    {
+        public int? BranchId { get; set; }     // null = 회사 공통
+        public string Grade { get; set; }
+        public string PartCode { get; set; }
+        public string StorageType { get; set; } // chilled / frozen
+    }
+
+    internal class ReservationsResponse
+    {
+        public bool Success { get; set; }
+        public List<ReservationDto> Reservations { get; set; } = new List<ReservationDto>();
+    }
+    internal class ReservationDto
+    {
+        public int? BranchId { get; set; }     // null = 회사 공통
+        public string Grade { get; set; }
+        public string PartCode { get; set; }
+        public string StorageType { get; set; } // chilled / frozen
+    }
+
+    internal class ConvertFrozenResultDto
+    {
+        public bool Success { get; set; }
+        public string Barcode { get; set; }
+        public int StockItemId { get; set; }
+        public string ProductionGroup { get; set; }  // "냉동변환"
+    }
+
+    internal class DeleteResultDto
+    {
+        public bool Success { get; set; }
+        public string Barcode { get; set; }
+        public bool Deleted { get; set; }
+        public bool AlreadyDeleted { get; set; }     // true = 이미 없거나 삭제됨(멱등)
+    }
+}

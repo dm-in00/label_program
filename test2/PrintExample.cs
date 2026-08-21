@@ -102,35 +102,34 @@ public class PrintExample : Form
         string[] set_text = new string[50];
         string cu_code = "";
 
-        string dbcon = "";
+        string dbcon = ConnectionHelper.GetConnectionString("local"); // new_erp 단일 소스
 
-        if (conversion_type == "2")
-        {
-            dbcon = Connerp;
-        }
-        else
-        {
-            dbcon = Conn;
-        }
         using (MySqlConnection mysqlConnection = new MySqlConnection(dbcon))
                {
 
             mysqlConnection.Open();
 
-
-            string selectQuery = $" SELECT pro.pro_labelname01, pc.pc_name, p.prod_date, p.prod_period, c.cu_code, c.cu_name, p.prod_weight, p.mm_no, p.prod_inum, p.prod_dnum, prod_age, ";
-            selectQuery += $" p.pro_label_code, md.md_name, pa.pa_code, pa.pa_name, com.co_name, com.co_code, com.co_addr, p.prod_id, p.prod_expiration_date, os.os_meatcolor, p.prod_cc_name ";
-            selectQuery += $" , os.os_texture, p.prod_area, bc.bu_name FROM mc_production AS p  ";
-            selectQuery += $" INNER JOIN ba_company AS com ON p.co_code = com.co_code ";
-            selectQuery += $" INNER JOIN mc_product AS pro ON p.pro_code = pro.pro_code ";
-            selectQuery += $" INNER JOIN mc_productclass AS pc ON pro.pc_code = pc.pc_code ";
-            selectQuery += $" INNER JOIN mc_custody AS c ON pro.cu_code = c.cu_code ";
-            selectQuery += $" INNER JOIN mc_meatdivision AS md ON md.md_code = pro.md_code ";
-            selectQuery += $" INNER JOIN mc_packing AS pa on pa.pa_code = pro.pa_code ";
-            selectQuery += $" INNER JOIN mc_ordersub AS os ON p.prod_inum = os.os_inum ";
-            selectQuery += $" INNER JOIN mc_ordermain AS om ON om.om_code = os.om_code ";
-            selectQuery += $" LEFT JOIN mc_butchery AS bc ON bc.bu_code = om.bu_code ";
-            selectQuery += $" WHERE p.prod_barcode = '{prod_barcode}' ";
+            // new_erp: 인쇄 필드 — production_stock 스냅샷 + product_type(라벨정보) + production_order_detail(도축장/무항생) + production_report_number(제조원) 조인.
+            //   레거시 컬럼명으로 alias 해 아래 인쇄 본문(reader.GetString) 무수정. 숫자컬럼은 GetString 대비 CAST CHAR.
+            //   제품명=primary_label_product_name, 도체번호=carcass_no, 품목보고번호=product_report_code_snapshot(스냅샷).
+            string _co = ErpApiClient.ResolveCompanyId(GlobalVariables.com_type);
+            string selectQuery = $" SELECT COALESCE(pt.primary_label_product_name,'') AS pro_labelname01, COALESCE(p.grade_label,'') AS pc_name, ";
+            selectQuery += $" DATE_FORMAT(p.produced_date,'%Y%m%d') AS prod_date, DATE_FORMAT(p.expires_at,'%Y%m%d') AS prod_period, ";
+            selectQuery += $" CASE WHEN p.storage_type='frozen' THEN '02' ELSE '01' END AS cu_code, COALESCE(pt.storage_method,'') AS cu_name, ";
+            selectQuery += $" CAST(p.weight AS CHAR) AS prod_weight, COALESCE(CAST(rn.mm_no AS CHAR),'') AS mm_no, COALESCE(p.trace_number,'') AS prod_inum, ";
+            selectQuery += $" COALESCE(p.carcass_no,'') AS prod_dnum, CAST(COALESCE(p.age_months,0) AS CHAR) AS prod_age, ";
+            selectQuery += $" COALESCE(p.product_report_code_snapshot,'') AS pro_label_code, COALESCE(p.part_name,'') AS md_name, ";
+            selectQuery += $" '' AS pa_code, CASE WHEN p.storage_type='frozen' THEN '냉동' ELSE '냉장' END AS pa_name, ";
+            selectQuery += $" COALESCE(p.counterparty_legacy_code,'') AS co_name, COALESCE(p.counterparty_legacy_code,'') AS co_code, '' AS co_addr, ";
+            selectQuery += $" p.barcode AS prod_id, DATE_FORMAT(p.produced_date,'%Y%m%d') AS prod_expiration_date, ";
+            selectQuery += $" COALESCE(p.meat_color_grade,'') AS os_meatcolor, '' AS prod_cc_name, COALESCE(p.texture_grade,'') AS os_texture, ";
+            selectQuery += $" COALESCE(CAST(p.branch_id AS CHAR),'') AS prod_area, COALESCE(d.slaughter_house,'') AS bu_name, ";
+            selectQuery += $" CAST(COALESCE(d.is_eco_friendly,0) AS CHAR) AS is_eco ";
+            selectQuery += $" FROM production_stock p ";
+            selectQuery += $" LEFT JOIN product_type pt ON pt.company_id=p.company_id AND pt.product_type_code=p.product_code ";
+            selectQuery += $" LEFT JOIN production_order_detail d ON d.id = p.raw_meat_record_id ";
+            selectQuery += $" LEFT JOIN production_report_number rn ON rn.company_id=p.company_id AND rn.product_code=p.product_code AND (rn.plant_id=p.plant_id OR rn.plant_id IS NULL) ";
+            selectQuery += $" WHERE p.company_id='{_co}' AND p.barcode = '{prod_barcode}' ";
 
             MySqlCommand selectCommand = new MySqlCommand(selectQuery, mysqlConnection);
 
@@ -211,51 +210,19 @@ public class PrintExample : Form
                     set_text[11] = reader.GetString("prod_inum"); //개체식별번호
                     prod_inum = reader.GetString("prod_inum");
 
-                    if (label_type == "2")
+                    // new_erp: 친환경/무항생 작업지시(is_eco)면 회사×도축장 무항생 인증을 조회해 인쇄.
+                    //   레거시 ba_company⨝mc_label(거래처별) 대체 — 인증은 회사가 도축장별로 등록(별도 테이블).
+                    if (label_type == "2" && reader.GetString("is_eco") == "1")
                     {
-
-                        using (MySqlConnection sqlServerConnection = new MySqlConnection(Conn))
+                        var _ecoRepo = new NewErpRepository(ConnectionHelper.GetConnectionString("local"), GlobalVariables.com_type);
+                        var _eco = _ecoRepo.ResolveEcoCertification(reader.GetString("bu_name")); // 도축장명으로 매칭(없으면 회사 공통)
+                        if (_eco != null)
                         {
-                            sqlServerConnection.Open();
-
-                            string query = "SELECT com.co_code, l.lb_cate, l.lb_name FROM ba_company AS com ";
-                            query += " LEFT JOIN mc_label AS l ON (com.lb_code1 = l.lb_code AND l.lb_cate = '0') ";
-                            query += " OR (com.lb_code2 = l.lb_code AND l.lb_cate = '1') ";
-                            query += " OR (com.lb_code3 = l.lb_code AND l.lb_cate = '2') ";
-                            query += " OR (com.lb_code4 = l.lb_code AND l.lb_cate = '3') ";
-                            query += " WHERE com.co_code = '"+ reader.GetString("co_code") + "' AND l.lb_flag = '1' ORDER BY lb_cate ASC ";
-
-                            MySqlCommand command = new MySqlCommand(query, sqlServerConnection);
-
-                            using (MySqlDataReader reader2 = command.ExecuteReader())
-                            {
-                                while (reader2.Read())
-                                {
-                                    switch (reader2["lb_cate"].ToString())
-                                    {
-                                        case "0":
-                                            set_text[12] = reader2["lb_name"].ToString(); //무항생 인증번호
-                                            break;
-
-                                        case "1":
-                                            set_text[13] = reader2["lb_name"].ToString(); //무항생 인증품목
-                                            break;
-
-                                        case "2":
-                                            set_text[15] = reader2["lb_name"].ToString(); //무항생 생산자
-                                            break;
-
-                                        case "3":
-                                            set_text[16] = reader2["lb_name"].ToString(); //무항생 주소
-                                            break;
-                                    }
-                                }
-                            }
-
-                            sqlServerConnection.Close();
-
+                            set_text[12] = _eco.CertNumber ?? "";   //무항생 인증번호
+                            set_text[13] = _eco.CertItem ?? "";     //무항생 인증품목
+                            set_text[15] = _eco.ProducerName ?? ""; //무항생 생산자
+                            set_text[16] = _eco.Address ?? "";      //무항생 주소
                         }
-
                     }
 
                     set_text[17] = reader.GetString("prod_dnum"); //도체번호
@@ -273,7 +240,7 @@ public class PrintExample : Form
                     {
                         if (GlobalVariables.com_type == "2")
                         {
-                            set_text[27] = "판매원:주식회사 품 대구 동구 동촌로 289 대왕빌딩 2층";
+                            set_text[27] = "판매원:주식회사 품 대구경상북도 영천시 동강포길 29-5";
                         }
                         else
                         {

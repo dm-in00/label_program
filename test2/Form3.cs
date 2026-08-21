@@ -98,11 +98,14 @@ namespace label_program
 
                     DataSet ds = new DataSet();
 
-                    string sql = $"SELECT os.os_conversion, om.om_method, COUNT(CASE WHEN om.om_odate = '{om_date}' THEN 1 ELSE NULL END) AS cnt ";
-                    sql += $"FROM mc_ordermain AS om ";
-                    sql += $"INNER JOIN mc_ordersub AS os ON om.om_code = os.om_code ";
-                    sql += $"WHERE os.os_conversion != '' ";  // WHERE 조건으로 변경
-                    sql += $"GROUP BY om.om_method, os.os_conversion";
+                    // new_erp: 작업지시 개수(work_method 별). 레거시 om_method/os_conversion 을 work_method 로 합성해 버튼 로직 재사용.
+                    string _co = ErpApiClient.ResolveCompanyId(GlobalVariables.com_type);
+                    string sql = $"SELECT CASE work_method WHEN '임가공' THEN '2' ELSE '1' END AS om_method, ";
+                    sql += $"CASE work_method WHEN '자체생산' THEN '1' WHEN '냉동변환' THEN '2' WHEN '제품변환' THEN '3' ELSE '' END AS os_conversion, ";
+                    sql += $"COUNT(*) AS cnt ";
+                    sql += $"FROM production_order ";
+                    sql += $"WHERE company_id = '{_co}' AND production_date = '{NewErpRepository.ToIsoDate(om_date)}' ";
+                    sql += $"GROUP BY work_method";
 
                     // SQL 연결 및 명령 설정
                     using (MySqlConnection connect = new MySqlConnection(Conn))
@@ -153,12 +156,22 @@ namespace label_program
                     conn2.Open();
 
                     DataSet ds = new DataSet();
-                    string sql = $"SELECT om.*, os.*, c.co_name, d.md_name, e.pc_name FROM mc_ordermain as om ";
-                    sql += $" inner join mc_ordersub as os on om.om_code = os.om_code ";
-                    sql += $" inner join ba_company c on om.co_code = c.co_code";
-                    sql += $" inner join mc_meatdivision d on os.md_code= d.md_code";
-                    sql += $" left join mc_productclass e on os.pc_code = e.pc_code";
-                    sql += $" WHERE om_odate = '{om_date}' ";
+                    // new_erp: 작업지시 목록 — production_order(o) ⨝ production_order_detail(d). 레거시 컬럼명으로 alias 해 아래 채움 loop 재사용.
+                    //   co_code=buyer_code(바코드 원천, 4자리/98000- 형식 그대로), os_dnum=carcass_number, os_inum=trace_number, 구분=work_method.
+                    string _coId = ErpApiClient.ResolveCompanyId(GlobalVariables.com_type);
+                    string sql = $"SELECT ";
+                    sql += $" CASE o.work_method WHEN '임가공' THEN '2' ELSE '1' END AS om_method, ";
+                    sql += $" CASE o.work_method WHEN '자체생산' THEN '1' WHEN '냉동변환' THEN '2' WHEN '제품변환' THEN '3' ELSE '1' END AS os_conversion, ";
+                    sql += $" DATE_FORMAT(o.production_date,'%Y%m%d') AS os_expiration_date, ";  // 변환일 표시(=생산일)
+                    sql += $" d.trace_number AS os_inum, d.id AS om_code, '1' AS os_no, ";
+                    sql += $" o.buyer_code AS co_code, o.buyer_name AS co_name, ";
+                    sql += $" d.product_name AS md_name, d.grade AS pc_name, ";
+                    sql += $" d.cold_weight AS os_coldweight, d.carcass_number AS os_dnum, ";
+                    sql += $" CASE WHEN d.is_eco_friendly=1 THEN '2' ELSE '1' END AS os_eco_type, ";
+                    sql += $" '' AS md_code, d.grade AS pc_code, "; // pc_code=등급 → 제품버튼 필터(부위는 화면 버튼으로 선택)
+                    sql += $" o.branch_id AS branch_id "; // 도체 지점 → 기본생산/예약 회색 판정용
+                    sql += $" FROM production_order o JOIN production_order_detail d ON d.id = o.id ";
+                    sql += $" WHERE o.company_id = '{_coId}' AND o.production_date = '{NewErpRepository.ToIsoDate(om_date)}' ";
 
                     if (om_type == "all")
                     {
@@ -166,14 +179,22 @@ namespace label_program
                     }
                     else if (om_type == "4")
                     {
-                        sql += "and om.om_method = '2'";
+                        sql += " and o.work_method = '임가공'";
                     }
-                    else
+                    else if (om_type == "1")
                     {
-                        sql += "and os.os_conversion = '" + om_type + "'";
+                        sql += " and o.work_method = '자체생산'";
+                    }
+                    else if (om_type == "2")
+                    {
+                        sql += " and o.work_method = '냉동변환'";
+                    }
+                    else if (om_type == "3")
+                    {
+                        sql += " and o.work_method = '제품변환'";
                     }
 
-                    sql += " order by os.om_code asc, os.os_no asc";
+                    sql += " order by d.id asc";
 
                     MySqlDataAdapter adpt = new MySqlDataAdapter(sql, conn2);
 
@@ -241,6 +262,7 @@ namespace label_program
                         {
                             CustomProperty1 = ds.Tables[0].Rows[i]["md_code"].ToString(),
                             CustomProperty2 = ds.Tables[0].Rows[i]["pc_code"].ToString(),
+                            CustomProperty3 = ds.Tables[0].Rows[i]["branch_id"].ToString(), // 도체 지점(branch_id)
                         };
 
 
@@ -445,204 +467,21 @@ namespace label_program
 
         private void button6_Click(object sender, EventArgs e)
         {
-            string prod_area = "";
+            // 자료수신 = Form1 이 현재 선택한 날짜(GlobalVariables.prod_date)로 수신한다.
+            //   Form3 오픈 시 넘겨받은 om_date 는 그 뒤 Form1 에서 날짜를 바꿨으면 stale 이므로, 클릭 시점 최신값으로 갱신.
+            if (!string.IsNullOrEmpty(GlobalVariables.prod_date))
+                om_date = GlobalVariables.prod_date;
+
+            // new_erp: 작업지시 가져오기 = 전체 동기화(작업지시/제품/마스터/보고번호). 레거시 erp→local mc_* 복사 대체.
             try
             {
-                using (MySqlConnection areaConnection = new MySqlConnection(Conn))
-                {
-                    try
-                    {
-                        areaConnection.Open();
-
-                        string query = "SELECT pc_no, part from main_setting";
-
-                        MySqlCommand areacommand = new MySqlCommand(query, areaConnection);
-
-                        using (MySqlDataReader areareader = areacommand.ExecuteReader())
-                        {
-                            while (areareader.Read())
-                            {
-                                prod_area = Convert.ToString((int)areareader["part"]);
-                            }
-                        }
-
-                        areaConnection.Close();
-                    }
-                    catch (Exception ex)
-                    {
-                        MessageBox.Show($"Error accessing main_setting: {ex.Message}", "Error", MessageBoxButtons.OK, MessageBoxIcon.Error);
-                        return;
-                    }
-                }
-
-                using (MySqlConnection mysqlConnection = new MySqlConnection(Connerp))
-                using (MySqlConnection mysqlConnection1 = new MySqlConnection(Conn))
-                {
-                    try
-                    {
-                        mysqlConnection.Open();
-                        mysqlConnection1.Open();
-                    }
-                    catch (Exception ex)
-                    {
-                        MessageBox.Show($"Error opening database connections: {ex.Message}", "Error", MessageBoxButtons.OK, MessageBoxIcon.Error);
-                        return;
-                    }
-
-                    string om_date = DateTime.Now.ToString("yyyyMMdd");
-                    string selectQuery = $"SELECT om_no, om_code, om_odate, om_otime, co_code, co_scode, mm_no, om_memo, bu_code, fa_code, br_code, sp_code, om_method, co_name2 FROM mc_ordermain WHERE om_odate = '{om_date}' AND prod_area = '{prod_area}'";
-
-                    MySqlCommand selectCommand = new MySqlCommand(selectQuery, mysqlConnection);
-
-                    try
-                    {
-                        using (MySqlDataReader reader = selectCommand.ExecuteReader())
-                        {
-                            if (reader.HasRows)
-                            {
-                                while (reader.Read())
-                                {
-                                    string om_code = reader.GetString("om_code");
-
-                                    try
-                                    {
-                                        // 서브 테이블 삭제
-                                        string sub_del = $"DELETE FROM mc_ordersub WHERE om_code = '{om_code}' ";
-                                        using (MySqlCommand sub_del_command = new MySqlCommand(sub_del, mysqlConnection1))
-                                        {
-                                            sub_del_command.ExecuteNonQuery();
-                                        }
-
-                                        // 메인 테이블 삭제
-                                        string main_del = $"DELETE FROM mc_ordermain WHERE om_code = '{om_code}' ";
-                                        using (MySqlCommand main_del_command = new MySqlCommand(main_del, mysqlConnection1))
-                                        {
-                                            main_del_command.ExecuteNonQuery();
-                                        }
-
-                                        StringBuilder values = new StringBuilder();
-                                        StringBuilder columns = new StringBuilder();
-
-                                        for (int i = 0; i < reader.FieldCount; i++)
-                                        {
-                                            string columnName = reader.GetName(i);
-                                            string columnValue = "";
-
-                                            if (!reader.IsDBNull(i))
-                                            {
-                                                columnValue = reader.GetValue(i).ToString();
-                                                columns.Append(columnName + ",");
-                                                values.Append("'" + columnValue + "',");
-                                            }
-                                        }
-
-                                        if (columns.Length > 0)
-                                        {
-                                            columns.Length--; // 마지막 쉼표 제거
-                                            values.Length--; // 마지막 쉼표 제거
-
-                                            string insertQuery = $"INSERT INTO mc_ordermain ({columns}) VALUES ({values})";
-
-                                            using (MySqlConnection sqlServerConnection = new MySqlConnection(Conn))
-                                            using (MySqlConnection mysqlConnection2 = new MySqlConnection(Connerp))
-                                            using (MySqlCommand insertCommand = new MySqlCommand(insertQuery, sqlServerConnection))
-                                            {
-                                                try
-                                                {
-                                                    sqlServerConnection.Open();
-                                                    mysqlConnection2.Open();
-
-                                                    insertCommand.ExecuteNonQuery();
-
-                                                    string selectQuery2 = $"SELECT om_code, os_no, md_code, pc_code, cc_name, os_num, os_coldweight, os_tailweight, os_weight, os_inum, os_dnum, os_division,";
-                                                    selectQuery2 += $" os_age, mm_no, fa_code, os_expiration_date, os_conversion, os_eco_type, os_meatcolor, os_texture FROM mc_ordersub WHERE om_code = '{om_code}' ";
-
-                                                    Console.WriteLine(selectQuery2);
-
-                                                    MySqlCommand selectCommand2 = new MySqlCommand(selectQuery2, mysqlConnection2);
-
-                                                    using (MySqlDataReader reader2 = selectCommand2.ExecuteReader())
-                                                    {
-                                                        while (reader2.Read())
-                                                        {
-                                                            StringBuilder values2 = new StringBuilder();
-                                                            StringBuilder columns2 = new StringBuilder();
-
-                                                            for (int j = 0; j < reader2.FieldCount; j++)
-                                                            {
-                                                                string columnName2 = reader2.GetName(j);
-                                                                string columnValue2 = "";
-
-                                                                if (!reader2.IsDBNull(j))
-                                                                {
-                                                                    columnValue2 = reader2.GetValue(j).ToString();
-                                                                    columns2.Append(columnName2 + ",");
-                                                                    values2.Append("'" + columnValue2 + "',");
-                                                                }
-                                                            }
-
-                                                            columns2.Length--; // 마지막 쉼표 제거
-                                                            values2.Length--; // 마지막 쉼표 제거
-
-                                                            string insertQuery2 = $"INSERT INTO mc_ordersub ({columns2}) VALUES ({values2})";
-
-                                                            try
-                                                            {
-                                                                using (MySqlCommand insertCommand2 = new MySqlCommand(insertQuery2, sqlServerConnection))
-                                                                {
-                                                                    insertCommand2.ExecuteNonQuery();
-                                                                }
-                                                            }
-                                                            catch (Exception ex)
-                                                            {
-                                                                MessageBox.Show($"인터넷 연결이 불안정합니다1. ", "Error", MessageBoxButtons.OK, MessageBoxIcon.Error);
-                                                            }
-                                                        }
-                                                    }
-                                                }
-                                                catch (Exception ex)
-                                                {
-                                                    MessageBox.Show($"인터넷 연결이 불안정합니다2. ", "Error", MessageBoxButtons.OK, MessageBoxIcon.Error);
-                                                }
-                                            }
-                                        }
-                                    }
-                                    catch (Exception ex)
-                                    {
-                                        MessageBox.Show($"인터넷 연결이 불안정합니다3. ", "Error", MessageBoxButtons.OK, MessageBoxIcon.Error);
-                                    }
-                                }
-                            }
-                            reader.Close();
-                        }
-                    }
-                    catch (Exception ex)
-                    {
-                        MessageBox.Show($"인터넷 연결이 불안정합니다4. ", "Error", MessageBoxButtons.OK, MessageBoxIcon.Error);
-                    }
-
-
-                    try
-                    {
-                        mysqlConnection.Close();
-                        mysqlConnection1.Close();
-                    }
-                    catch (Exception ex)
-                    {
-                        MessageBox.Show($"인터넷 연결이 불안정합니다5. ", "Error", MessageBoxButtons.OK, MessageBoxIcon.Error);
-                    }
-                }
+                NewErpRepository.RunFullSync(ConnectionHelper.GetConnectionString("local"), GlobalVariables.com_type, NewErpRepository.ToIsoDate(om_date));
             }
-            catch (Exception ex)
+            catch (Exception _syncEx)
             {
-                MessageBox.Show($"인터넷 연결이 불안정합니다6. ", "Error", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                MessageBox.Show($"작업지시 동기화 오류: {_syncEx.Message}", "Error", MessageBoxButtons.OK, MessageBoxIcon.Error);
             }
 
-            database.CopyCompanyData(
-                ConnectionHelper.GetConnectionString("local"),
-                ConnectionHelper.GetConnectionString("erp"),
-                prod_area
-            );
 
             this.button1.BackColor = Color.YellowGreen;
             this.button2.BackColor = Color.Gainsboro;

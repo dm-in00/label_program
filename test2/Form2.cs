@@ -719,16 +719,11 @@ namespace label_program
 
                         if (oldComType != selectedValue3)
                         {
-                            database.CopyData(
+                            // 새 ERP 동기화(레거시 CopyData/CopyOrderData 대체).
+                            NewErpRepository.RunFullSync(
                                 ConnectionHelper.GetConnectionString("local"),
-                                ConnectionHelper.GetConnectionString("erp")
-                            );
-
-                            database.CopyOrderData(
-                                ConnectionHelper.GetConnectionString("local"),
-                                ConnectionHelper.GetConnectionString("erp"),
-                                prod_area
-                            );
+                                GlobalVariables.com_type,
+                                DateTime.Now.ToString("yyyy-MM-dd"));
                         }
                     }
                     catch (Exception ex)

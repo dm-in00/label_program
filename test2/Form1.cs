@@ -67,6 +67,7 @@ namespace label_program
 
         string pro_button_type = "1";
         string prod_area = "";
+        string selected_branch_id = ""; // 선택한 작업지시(도체)의 지점 branch_id — 기본생산/예약 회색 판정용
         string pc_no = "";
         string bottle_count = "";
         string om_code = "";
@@ -272,6 +273,7 @@ namespace label_program
             textBox12.Text = "0.00";
 
             old_date = dateTimePicker1.Value; // 초기값 설정
+            GlobalVariables.prod_date = dateTimePicker1.Value.ToString("yyyyMMdd"); // Form3 자료수신용 초기 공유값
 
             textBox12.ReadOnly = true;
             textBox13.ReadOnly = true;
@@ -685,61 +687,60 @@ namespace label_program
 
             string om_date = dateTimePicker1.Value.ToString("yyyyMMdd");
 
-            string DB_con = os_type == "2" ? ConnectionHelper.GetConnectionString("erp") : Conn;
-            //string DB_con = ConnectionHelper.GetConnectionString("erp");
+            string DB_con = ConnectionHelper.GetConnectionString("local"); // new_erp
 
             using (MySqlConnection conn2 = new MySqlConnection(DB_con))
             {
                 conn2.Open();
 
                 DataSet ds = new DataSet();
-                string sql = "select a.prod_id, a.pro_code, b.pro_name, c.co_name, a.prod_weight, a.prod_inum, a.prod_barcode, a.prod_conversion, a.prod_hajaflag " +
-                             "from mc_production AS a " +
-                             "INNER JOIN mc_product AS b ON a.pro_code = b.pro_code " +
-                             "INNER JOIN ba_company AS c ON a.co_code = c.co_code " +
-                             "WHERE a.prod_delflag = '0' ";
-                
+                // new_erp production_stock 기준(레거시 mc_production 대체). 개체번호(trace)+생산일 필터.
+                string sql = "select s.barcode, s.product_code, s.product_name, s.weight, s.trace_number, " +
+                             "s.production_group, s.b_grade_flag " +
+                             "from production_stock s " +
+                             "where s.company_id=@co and s.delete_flag=0 and s.trace_number=@prod_inum ";
+
                 if (os_type == "2" || os_type == "3")
                 {
-                    sql += "and (a.prod_conversion = '2' or a.prod_conversion = '3') and a.prod_conversion_date = @om_date and prod_inum = @prod_inum ";
+                    sql += "and s.production_group='냉동변환' and s.produced_date=@om_date ";
                 }
                 else
                 {
-                    sql += "and (a.prod_conversion = '1') and a.prod_date = @om_date and prod_inum = @prod_inum and prod_iceflag = '0' ";
+                    sql += "and (s.production_group is null or s.production_group<>'냉동변환') and s.produced_date=@om_date ";
                 }
-                sql += "order by a.prod_id desc";
+                sql += "order by s.id desc";
 
                 MySqlDataAdapter adpt = new MySqlDataAdapter(sql, conn2);
+                adpt.SelectCommand.Parameters.AddWithValue("@co", ErpApiClient.ResolveCompanyId(GlobalVariables.com_type));
                 adpt.SelectCommand.Parameters.AddWithValue("@prod_inum", prod_inum);
-                adpt.SelectCommand.Parameters.AddWithValue("@om_date", om_date);
+                adpt.SelectCommand.Parameters.AddWithValue("@om_date", NewErpRepository.ToIsoDate(om_date));
 
                 adpt.Fill(ds, "test1");
 
                 for (int i = 0; i < ds.Tables[0].Rows.Count; i++)
                 {
+                    string bc = ds.Tables[0].Rows[i]["barcode"].ToString();
+
                     ListViewItem lvi = new ListViewItem((i + 1).ToString());
-                    lvi.SubItems.Add(ds.Tables[0].Rows[i]["prod_id"].ToString());
-                    lvi.SubItems.Add(ds.Tables[0].Rows[i]["pro_code"].ToString());
-                    lvi.SubItems.Add(ds.Tables[0].Rows[i]["pro_name"].ToString());
-                    lvi.SubItems.Add(ds.Tables[0].Rows[i]["prod_weight"].ToString());
-                    lvi.SubItems.Add(ds.Tables[0].Rows[i]["co_name"].ToString());
+                    lvi.SubItems.Add(bc);                                                   // [1] 바코드(삭제/전환 키)
+                    lvi.SubItems.Add(ds.Tables[0].Rows[i]["product_code"].ToString());       // [2] 제품코드
+                    lvi.SubItems.Add(ds.Tables[0].Rows[i]["product_name"].ToString());       // [3] 제품명
+                    lvi.SubItems.Add(ds.Tables[0].Rows[i]["weight"].ToString());             // [4] 중량
+                    lvi.SubItems.Add("");                                                     // [5] 업체명(새 ERP 미보유)
 
-                    string prod_barcode = ds.Tables[0].Rows[i]["prod_barcode"].ToString();
+                    string result = bc.Length >= 5 ? bc.Substring(bc.Length - 5, 4) : bc;
 
-                    string result = prod_barcode.Substring(prod_barcode.Length - 5, 4);
+                    lvi.SubItems.Add(result);                                                 // [6]
+                    lvi.SubItems.Add(ds.Tables[0].Rows[i]["trace_number"].ToString());       // [7] 개체번호
 
-                    lvi.SubItems.Add(result);
-
-                    lvi.SubItems.Add(ds.Tables[0].Rows[i]["prod_inum"].ToString());
-
-                    if (os_type == "2" && ds.Tables[0].Rows[i]["prod_conversion"].ToString() == "3")
+                    if (os_type == "2" && ds.Tables[0].Rows[i]["production_group"].ToString() == "냉동변환")
                     {
                         lvi.SubItems.Add("완료");
                     }
 
-                    lvi.Tag = ds.Tables[0].Rows[i]["prod_hajaflag"].ToString();
+                    lvi.Tag = ds.Tables[0].Rows[i]["b_grade_flag"].ToString();
 
-                    if (ds.Tables[0].Rows[i]["prod_hajaflag"].ToString() == "1")
+                    if (ds.Tables[0].Rows[i]["b_grade_flag"].ToString() == "1")
                     {
                         lvi.BackColor = Color.Tomato;
                     }
@@ -748,14 +749,10 @@ namespace label_program
                         lvi.BackColor = Color.White;
                     }
 
-                    if (ds.Tables[0].Rows[i]["prod_id"].ToString() == prod_id || ds.Tables[0].Rows[i]["pro_code"].ToString() == prod_id)
+                    if (bc == prod_id)
                     {
                         lvi.EnsureVisible();
-
-                        //lvi.Selected = true; // 항목 선택
                         lvi.BackColor = Color.LightBlue;
-
-
                     }
 
                     listView1.Items.Add(lvi);
@@ -874,6 +871,7 @@ namespace label_program
                 // 예시: 가져온 데이터를 출력
                 textBox1.Tag = selectedData.CustomProperty1;
                 textBox2.Tag = selectedData.CustomProperty2;
+                selected_branch_id = selectedData.CustomProperty3; // 도체 지점 → 회색 판정용
                 // ... (필요한 만큼 추가)
             }
 
@@ -1048,7 +1046,7 @@ namespace label_program
             if (type != "0")
             {
 
-                using (MySqlConnection conn = new MySqlConnection(Conn))
+                using (MySqlConnection conn = new MySqlConnection(ConnectionHelper.GetConnectionString("local")))
                 {
                     conn.Open();
 
@@ -1066,46 +1064,87 @@ namespace label_program
                     }
                     else
                     {
-                        if (textBox2.Text == "재공품")
+                        // new_erp: 제품 선택 버튼 — product_type 조회(레거시 mc_product/mc_productpart 대체).
+                        //   부위(md)는 작업지시에 없고 화면 버튼 클릭으로 선택 → 부위 필터 없음.
+                        //   등급(작업지시 = textBox2.Tag)+냉장/냉동(버튼 종류)으로만 필터. 등급은 grade_label/grade_code 관용 매칭.
+                        string _co = ErpApiClient.ResolveCompanyId(GlobalVariables.com_type);
+                        string _grade = textBox2.Tag == null ? "" : textBox2.Tag.ToString();
+                        sql = $"SELECT product_type_code AS pro_code, name AS pro_name, part_code AS part_code, ";
+                        sql += $" COALESCE(NULLIF(primary_label_product_name,''), name) AS pro_labelname01, ";
+                        sql += $" CASE WHEN storage_type='frozen' THEN '02' ELSE '01' END AS cu_code, sort_order ";
+                        sql += $" FROM product_type WHERE company_id='{_co}' AND is_active=1 ";
+
+                        if (textBox2.Text == "재공품" || textBox2.Text == "가공품")
                         {
-                            sql = $"SELECT p.* from mc_product AS p WHERE p.pro_flag = '1' AND pd_code = '05' AND p.md_code = '{textBox1.Tag}' ORDER BY p.prop_code ASC ";
-                        }
-                        else if(textBox2.Text == "가공품"){
-                            sql = $"SELECT p.* from mc_product AS p WHERE p.pro_flag = '1' AND pd_code = '04' AND p.md_code = '{textBox1.Tag}' ORDER BY p.prop_code ASC ";
+                            // 재공품/가공품 — 등급 무관, 전 부위 표시(작업자가 버튼 클릭으로 부위 선택)
                         }
                         else
                         {
-                            if (type == "1")
+                            if (_grade != "") sql += $" AND (grade_label='{_grade}' OR grade_code='{_grade}') "; // 등급(작업지시)
+                            if (type == "1") sql += $" AND storage_type='chilled' ";      // 냉장 부분육
+                            else if (type == "2") sql += $" AND storage_type='frozen' ";  // 냉동 부분육
+                            // type "3"(제품)·"4"(특수): 냉장/냉동 구분 없이 등급만
+                        }
+                        sql += $" ORDER BY sort_order ASC, product_type_code ASC ";
+
+                        MySqlDataAdapter adpt = new MySqlDataAdapter(sql, conn);
+                        adpt.Fill(ds, "product_type");
+
+                        // 기본생산 스펙 로드 — 이 지점(prod_area)×등급에 '생산할 부위'+보관형태. 스펙에 없거나
+                        //   보관형태가 다른 부위 버튼은 아래 루프에서 회색 처리한다. 재공품/가공품·등급없음은 미적용.
+                        //   스펙이 한 건도 없으면(미설정) 회색 처리 안 함(기존 동작 유지).
+                        // 일반색 대상 집합 = 기본생산 스펙 ∪ 그날 생산예약(요청제품). "부위코드|보관형태(chilled/frozen)".
+                        //   여기에 없는(스펙에도 없고 예약에도 없는) 부위·보관형태 버튼을 회색 처리한다.
+                        HashSet<string> normalKeys = new HashSet<string>();
+                        bool applyGray = _grade != "" && textBox2.Text != "재공품" && textBox2.Text != "가공품";
+                        if (applyGray)
+                        {
+                            // 기본생산 스펙 — 지점 지정 + 회사공통(branch_id NULL) 둘 다 포함(부위별 폴백).
+                            //   지점은 선택한 작업지시(도체)의 branch_id(웹 ERP와 동일). 없으면 회사공통만.
+                            string specSql = "SELECT part_code, storage_type FROM product_basic_list " +
+                                "WHERE company_id=@co AND grade=@gr AND (branch_id=@br OR branch_id IS NULL)";
+                            using (MySqlCommand specCmd = new MySqlCommand(specSql, conn))
                             {
-                                sql = $"SELECT p.* from mc_product AS p " +
-                                    $" inner join mc_productpart AS pp ON p.prop_code = pp.prop_code " +
-                                    $" WHERE p.pro_flag = '1' AND p.ad_code = '01' AND p.prop_code != '' AND p.pd_code = '01' AND pp.prop_flag = '1' " +
-                                    $" AND p.md_code = '{textBox1.Tag}' AND p.pc_code = '{textBox2.Tag}' AND p.cu_code = '01' ORDER BY p.prop_code ASC ";
+                                specCmd.Parameters.AddWithValue("@co", _co);
+                                specCmd.Parameters.AddWithValue("@gr", _grade);
+                                specCmd.Parameters.AddWithValue("@br", string.IsNullOrEmpty(selected_branch_id) ? (object)DBNull.Value : selected_branch_id);
+                                using (MySqlDataReader specR = specCmd.ExecuteReader())
+                                {
+                                    while (specR.Read())
+                                    {
+                                        string pc = specR["part_code"]?.ToString() ?? "";
+                                        string stt = specR["storage_type"]?.ToString() ?? "";
+                                        if (pc != "") normalKeys.Add(pc + "|" + stt);
+                                    }
+                                }
                             }
-                            else if (type == "2")
+                            // 기본 스펙이 하나도 없으면(미설정) 회색 판정 자체를 끈다(전부 회색 되는 사고 방지).
+                            if (normalKeys.Count == 0) applyGray = false;
+                        }
+                        if (applyGray)
+                        {
+                            // 생산예약(요청제품) — 예약된 (부위,보관형태)도 일반색 대상에 합류(기본 ∪ 예약). 생산일=달력 날짜.
+                            //   지점은 선택한 작업지시(도체)의 branch_id(웹 ERP와 동일).
+                            string prodDate = dateTimePicker1.Value.ToString("yyyy-MM-dd");
+                            string resSql = "SELECT part_code, storage_type FROM production_reservation " +
+                                "WHERE company_id=@co AND production_date=@pd AND grade=@gr AND (branch_id=@br OR branch_id IS NULL)";
+                            using (MySqlCommand resCmd = new MySqlCommand(resSql, conn))
                             {
-                                sql = $"SELECT p.* from mc_product AS p " +
-                                    $" inner join mc_productpart AS pp ON p.prop_code = pp.prop_code " +
-                                    $" WHERE p.pro_flag = '1' AND p.ad_code = '01' AND p.prop_code != '' AND p.pd_code = '01' AND pp.prop_flag = '1' " +
-                                    $" AND p.md_code = '{textBox1.Tag}' AND p.pc_code = '{textBox2.Tag}' AND p.cu_code = '02' ORDER BY p.prop_code ASC ";
-                            }
-                            else if (type == "3")
-                            {
-                                sql = $"SELECT p.* from mc_product AS p " +
-                                    $" inner join mc_productpart AS pp ON p.prop_code = pp.prop_code " +
-                                    $" WHERE p.pro_flag = '1' AND p.ad_code = '01' AND p.prop_code != '' AND p.pd_code = '02' AND pp.prop_flag = '1' " +
-                                    $" AND p.md_code = '{textBox1.Tag}' AND p.pc_code = '{textBox2.Tag}' ORDER BY p.cu_code ASC, p.prop_code ASC ";
-                            }
-                            else if (type == "4")
-                            {
-                                sql = $"SELECT p.* from mc_product AS p " +
-                                    $" inner join mc_productpart AS pp ON p.prop_code = pp.prop_code " +
-                                    $" WHERE p.pro_flag = '1' AND p.ad_code = '01' AND pp.prop_flag = '1' " +
-                                    $" AND p.prop_code in ('049', '092', '094', '038', '093') group by p.prop_code ORDER BY p.prop_code ASC ";
+                                resCmd.Parameters.AddWithValue("@co", _co);
+                                resCmd.Parameters.AddWithValue("@pd", prodDate);
+                                resCmd.Parameters.AddWithValue("@gr", _grade);
+                                resCmd.Parameters.AddWithValue("@br", string.IsNullOrEmpty(selected_branch_id) ? (object)DBNull.Value : selected_branch_id);
+                                using (MySqlDataReader resR = resCmd.ExecuteReader())
+                                {
+                                    while (resR.Read())
+                                    {
+                                        string pc = resR["part_code"]?.ToString() ?? "";
+                                        string stt = resR["storage_type"]?.ToString() ?? "";
+                                        if (pc != "") normalKeys.Add(pc + "|" + stt);
+                                    }
+                                }
                             }
                         }
-                        MySqlDataAdapter adpt = new MySqlDataAdapter(sql, conn);
-                        adpt.Fill(ds, "mc_product");
 
                         string bt_name = "";
 
@@ -1142,13 +1181,20 @@ namespace label_program
 
                                 }
 
-                                if (ds.Tables[0].Rows[i]["cu_code"].ToString() == "02")
+                                // 기본 색: 냉동(02)=파랑, 냉장(01)=검정.
+                                bool isFrozen = ds.Tables[0].Rows[i]["cu_code"].ToString() == "02";
+                                foundButton.ForeColor = isFrozen ? Color.Blue : Color.Black;
+
+                                // 일반색 대상(기본생산 스펙 ∪ 예약)에 없으면 회색 — 스펙에도 없고 예약도 안 된 부위/보관형태.
+                                //   part_code 가 비면(특수/재공 등) 판정 불가로 회색 처리하지 않는다.
+                                if (applyGray)
                                 {
-                                    foundButton.ForeColor = Color.Blue;
-                                }
-                                else
-                                {
-                                    foundButton.ForeColor = Color.Black;
+                                    string partCodeRow = ds.Tables[0].Rows[i]["part_code"]?.ToString() ?? "";
+                                    string storageRow = isFrozen ? "frozen" : "chilled";
+                                    if (partCodeRow != "" && !normalKeys.Contains(partCodeRow + "|" + storageRow))
+                                    {
+                                        foundButton.ForeColor = Color.Silver; // 살짝 회색(비대상 부위)
+                                    }
                                 }
 
                                 foundButton.Text = ds.Tables[0].Rows[i]["pro_labelname01"].ToString();
@@ -1731,265 +1777,104 @@ namespace label_program
 
         private void button35_Click(object sender, EventArgs e)
         {
+            // 날짜만 하루 감소 — 마감체크/동기화/화면갱신은 dateTimePicker1_ValueChanged 가 처리한다(중복 실행 방지).
             dateTimePicker1.Value = dateTimePicker1.Value.AddDays(-1);
-
-            string da_date = dateTimePicker1.Value.ToString("yyyy-MM-dd");
-
-            using (MySqlConnection sqlServerConnection = new MySqlConnection(Conn))
-            {
-                sqlServerConnection.Open();
-
-                string query = $"SELECT da_date from ba_dailyend where da_date = '{da_date}' and da_cate = '04' ";
-
-                MySqlCommand command = new MySqlCommand(query, sqlServerConnection);
-
-                using (MySqlDataReader reader = command.ExecuteReader())
-                {
-                    if (reader.HasRows)
-                    {
-                        end_check = "end";
-                    }
-                    else
-                    {
-                        end_check = "";
-                    }
-                }
-
-                sqlServerConnection.Close();
-
-            }
-
-            Console.WriteLine(da_date + "" + end_check);
-
-            set_order();
-            list_view_set("", "");
-            textBox15.Text = "";
-            textBox16.Text = "";
-            textBox17.Text = "";
-            textBox18.Text = "";
-
         }
 
         private void button36_Click(object sender, EventArgs e)
         {
-
+            // 날짜만 하루 증가 — 실제 처리는 ValueChanged 가 담당(중복 실행 방지).
             dateTimePicker1.Value = dateTimePicker1.Value.AddDays(1);
+        }
 
+        // 날짜 동기화 재진입 가드 — 동기화 중 날짜가 또 바뀌면 pending 표시만 하고, 끝난 뒤 최신 날짜로 한 번 더 돈다(coalesce).
+        private bool _dateSyncing = false;
+        private bool _dateSyncPending = false;
+
+        private async void dateTimePicker1_ValueChanged(object sender, EventArgs e)
+        {
             string da_date = dateTimePicker1.Value.ToString("yyyy-MM-dd");
 
+            // 마감(ba_dailyend) 체크 — 빠른 로컬 쿼리라 UI 스레드에서 그대로 수행.
             using (MySqlConnection sqlServerConnection = new MySqlConnection(Conn))
             {
                 sqlServerConnection.Open();
 
                 string query = $"SELECT da_date from ba_dailyend where da_date = '{da_date}' and da_cate = '04' ";
 
-                Console.WriteLine(query);
-
                 MySqlCommand command = new MySqlCommand(query, sqlServerConnection);
 
                 using (MySqlDataReader reader = command.ExecuteReader())
                 {
-                    if (reader.HasRows)
-                    {
-                        end_check = "end";
-                    }
-                    else
-                    {
-                        end_check = "";
-                    }
+                    end_check = reader.HasRows ? "end" : "";
                 }
 
                 sqlServerConnection.Close();
-
             }
 
-            Console.WriteLine(da_date + "" + end_check);
+            // Form3 '자료수신' 등이 클릭 시점의 최신 날짜를 쓸 수 있도록 공유값 갱신.
+            GlobalVariables.prod_date = dateTimePicker1.Value.ToString("yyyyMMdd");
 
-            set_order();
-            list_view_set("", "");
-            textBox15.Text = "";
-            textBox16.Text = "";
-            textBox17.Text = "";
-            textBox18.Text = "";
-
-        }
-
-        private void dateTimePicker1_ValueChanged(object sender, EventArgs e)
-        {
-
-            string da_date = dateTimePicker1.Value.ToString("yyyy-MM-dd");
-
-            using (MySqlConnection sqlServerConnection = new MySqlConnection(Conn))
-            {
-                sqlServerConnection.Open();
-
-                string query = $"SELECT da_date from ba_dailyend where da_date = '{da_date}' and da_cate = '04' ";
-
-                Console.WriteLine(query);
-
-                MySqlCommand command = new MySqlCommand(query, sqlServerConnection);
-
-                using (MySqlDataReader reader = command.ExecuteReader())
-                {
-                    if (reader.HasRows)
-                    {
-                        end_check = "end";
-                    }
-                    else
-                    {
-                        end_check = "";
-                    }
-                }
-
-                sqlServerConnection.Close();
-
-            }
-
-            set_order();
-            list_view_set("", "");
-            textBox15.Text = "";
-            textBox16.Text = "";
-            textBox17.Text = "";
-            textBox18.Text = "";
-
-        }
-
-        private void set_order()
-        {
-            string prod_date = dateTimePicker1.Value.ToString("yyyyMMdd");
-
+            // 이미 동기화가 진행 중이면 pending 만 세우고 반환(진행 중 sync 완료 후 최신 날짜로 재동기화).
+            if (_dateSyncing) { _dateSyncPending = true; return; }
+            _dateSyncing = true;
             try
             {
-                using (MySqlConnection mysqlConnection = new MySqlConnection(ConnectionHelper.GetConnectionString("erp")))
-                using (MySqlConnection mysqlConnection1 = new MySqlConnection(Conn))
+                do
                 {
-
-                    mysqlConnection.Open();
-                    mysqlConnection1.Open();
-
-                    string selectQuery = $" select om_no, om_code, om_odate, om_otime, co_code, co_scode, mm_no, om_memo, bu_code, fa_code, br_code, sp_code, om_method, co_name2 from mc_ordermain ";
-                    selectQuery += $" where om_odate = '{prod_date}' and prod_area = '{prod_area}' ";
-
-                    MySqlCommand selectCommand = new MySqlCommand(selectQuery, mysqlConnection);
-
-                    using (MySqlDataReader reader = selectCommand.ExecuteReader())
-                    {
-                        if (reader.HasRows)
-                        {
-
-                            while (reader.Read())
-                            {
-
-                                string om_code = reader.GetString("om_code");
-
-                                // 서브 테이블 삭제
-                                string sub_del = $"DELETE FROM mc_ordersub WHERE om_code = '{om_code}' ";
-                                using (MySqlCommand sub_del_command = new MySqlCommand(sub_del, mysqlConnection1))
-                                {
-                                    sub_del_command.ExecuteNonQuery();
-                                }
-
-                                // 메인 테이블 삭제
-                                string main_del = $"DELETE FROM mc_ordermain WHERE om_code = '{om_code}' ";
-                                using (MySqlCommand main_del_command = new MySqlCommand(main_del, mysqlConnection1))
-                                {
-                                    main_del_command.ExecuteNonQuery();
-                                }
-
-                                StringBuilder values = new StringBuilder();
-                                StringBuilder columns = new StringBuilder();
-
-                                for (int i = 0; i < reader.FieldCount; i++)
-                                {
-                                    string columnName = reader.GetName(i);
-                                    string columnValue = "";
-
-                                    if (!reader.IsDBNull(i))
-                                    {
-                                        columnValue = reader.GetValue(i).ToString();
-                                        columns.Append(columnName + ",");
-                                        values.Append("'" + columnValue + "',");
-                                    }
-                                }
-
-                                if (columns.Length > 0)
-                                {
-                                    columns.Length--; // 마지막 쉼표 제거
-                                    values.Length--; // 마지막 쉼표 제거
-
-                                    string insertQuery = $"INSERT INTO mc_ordermain ({columns}) VALUES ({values})";
-
-                                    using (MySqlConnection sqlServerConnection = new MySqlConnection(Conn))
-                                    using (MySqlConnection mysqlConnection2 = new MySqlConnection(ConnectionHelper.GetConnectionString("erp")))
-                                    using (MySqlCommand insertCommand = new MySqlCommand(insertQuery, sqlServerConnection))
-                                    {
-                                        sqlServerConnection.Open();
-                                        mysqlConnection2.Open();
-
-                                        insertCommand.ExecuteNonQuery();
-
-                                        string selectQuery2 = $" select om_code, os_no, md_code, pc_code, cc_name, os_num, os_coldweight, os_tailweight, os_weight, os_inum, os_dnum, os_division," +
-                                            $" os_age, mm_no, fa_code, os_expiration_date, os_conversion, os_eco_type, os_meatcolor, os_texture FROM mc_ordersub where om_code = '{om_code}' ";
-
-                                        MySqlCommand selectCommand2 = new MySqlCommand(selectQuery2, mysqlConnection2);
-
-                                        using (MySqlDataReader reader2 = selectCommand2.ExecuteReader())
-                                        {
-                                            while (reader2.Read())
-                                            {
-                                                StringBuilder values2 = new StringBuilder();
-                                                StringBuilder columns2 = new StringBuilder();
-
-                                                for (int j = 0; j < reader2.FieldCount; j++)
-                                                {
-                                                    string columnName2 = reader2.GetName(j);
-                                                    string columnValue2 = "";
-
-                                                    if (!reader2.IsDBNull(j))
-                                                    {
-                                                        columnValue2 = reader2.GetValue(j).ToString();
-                                                        columns2.Append(columnName2 + ",");
-                                                        values2.Append("'" + columnValue2 + "',");
-                                                    }
-                                                }
-
-                                                columns2.Length--; // 마지막 쉼표 제거
-                                                values2.Length--; // 마지막 쉼표 제거
-
-                                                string insertQuery2 = $"INSERT INTO mc_ordersub ({columns2}) VALUES ({values2})";
-
-                                                using (MySqlCommand insertCommand2 = new MySqlCommand(insertQuery2, sqlServerConnection))
-                                                {
-                                                    insertCommand2.ExecuteNonQuery();
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-
-                            }
-                        }
-                        else
-                        {
-
-                        }
-                        reader.Close(); // 반복문 종료 후에 reader를 닫음
-                    }
-
-                    mysqlConnection.Close();
-                    mysqlConnection1.Close();
-
-                }
+                    _dateSyncPending = false;
+                    // 날짜는 UI 스레드에서 캡처해 넘긴다(백그라운드에서 컨트롤 접근 금지).
+                    string prodDateIso = dateTimePicker1.Value.ToString("yyyy-MM-dd");
+                    // 네트워크 동기화는 UI 스레드 밖에서 — 화면 멈춤 방지.
+                    await Task.Run(() => set_order(prodDateIso));
+                    list_view_set("", "");
+                    textBox15.Text = "";
+                    textBox16.Text = "";
+                    textBox17.Text = "";
+                    textBox18.Text = "";
+                } while (_dateSyncPending);
             }
-            catch (Exception ex)
+            finally
             {
-                // 로그를 작성할 내용
-                string logMessage = $"[{DateTime.Now}] set_order 오류 : {ex} ";
+                _dateSyncing = false;
+            }
+        }
 
-                // 로그를 파일에 쓰기
-                WriteLog(logFilePath, logMessage);
+        // 선택 생산일(prodDateIso="yyyy-MM-dd") 기준 서버→로컬 동기화. 백그라운드 스레드에서 호출되므로
+        //   컨트롤(dateTimePicker) 을 참조하지 않고 넘겨받은 날짜만 쓴다.
+        private void set_order(string prodDateIso)
+        {
+            // new_erp: 작업지시 동기화(레거시 erp→local mc_ordermain/ordersub 복사 대체).
+            try
+            {
+                NewErpRepository.RunFullSync(ConnectionHelper.GetConnectionString("local"), GlobalVariables.com_type, NewErpRepository.ToIsoDate(prodDateIso));
+            }
+            catch (Exception _soEx)
+            {
+                WriteLog(logFilePath, $"[{DateTime.Now}] set_order 오류 : {_soEx.Message}");
             }
 
+            // new_erp: 중량수정 동기화 — 선택 생산일(달력)의 중량 보정건을 로컬 재고 중량에 반영.
+            //   (production_stock_processing 은 수정 발생일이라, 서버가 production_stock 과 조인해 생산일로 판정한다.)
+            try
+            {
+                NewErpRepository.RunWeightEditSync(ConnectionHelper.GetConnectionString("local"), GlobalVariables.com_type, prodDateIso);
+            }
+            catch (Exception _weEx)
+            {
+                WriteLog(logFilePath, $"[{DateTime.Now}] 중량수정 동기화 오류 : {_weEx.Message}");
+            }
+
+            // new_erp: 생산예약(요청제품) 동기화 — 선택 생산일의 요청 부위+보관을 로컬에 반영(부위 버튼 일반색 대상).
+            try
+            {
+                NewErpRepository.RunReservationSync(ConnectionHelper.GetConnectionString("local"), GlobalVariables.com_type, prodDateIso);
+            }
+            catch (Exception _rvEx)
+            {
+                WriteLog(logFilePath, $"[{DateTime.Now}] 생산예약 동기화 오류 : {_rvEx.Message}");
+            }
+            return;
         }
 
         private void listView1_ItemSelectionChanged(object sender, ListViewItemSelectionChangedEventArgs e) //리스트뷰 선택시 색상변경
@@ -2014,21 +1899,22 @@ namespace label_program
 
                 prod_id_set = prod_id;
 
-                using (MySqlConnection conn2 = new MySqlConnection(Conn))
+                using (MySqlConnection conn2 = new MySqlConnection(ConnectionHelper.GetConnectionString("local")))
                 {
                     conn2.Open();
 
                     DataSet ds = new DataSet();
-                    string sql = "select co_code, prod_dnum from mc_production where prod_id = '" + prod_id + "' ";
+                    // new_erp: prod_id = 바코드. 발급 시 저장한 co_code(counterparty_legacy_code)/도체번호(carcass_no) 스냅샷 조회.
+                    string sql = "select counterparty_legacy_code as co_code, carcass_no as prod_dnum from production_stock where barcode = '" + prod_id + "' and delete_flag=0 limit 1";
                     MySqlDataAdapter adpt = new MySqlDataAdapter(sql, conn2);
 
 
-                    adpt.Fill(ds, "mc_production");
+                    adpt.Fill(ds, "production_stock");
 
                     if (ds.Tables[0].Rows.Count > 0)
                     {
 
-                        if (weight_type == "2") { 
+                        if (weight_type == "2") {
                             textBox13.Text = e.Item.SubItems[4].Text;
                             textBox14.Text = e.Item.SubItems[4].Text;
                         }
@@ -2041,50 +1927,6 @@ namespace label_program
                         textBox9.Text = e.Item.SubItems[2].Text;
                         textBox10.Text = e.Item.SubItems[3].Text;
 
-
-                    }
-                    else
-                    {
-                        try
-                        {
-                            using (MySqlConnection conn3 = new MySqlConnection(ConnectionHelper.GetConnectionString("erp")))
-                            {
-                                conn3.Open();
-
-                                DataSet ds2 = new DataSet();
-                                string sql2 = "select co_code, prod_dnum from mc_production where prod_id = '" + prod_id + "' ";
-                                MySqlDataAdapter adpt2 = new MySqlDataAdapter(sql2, conn3);
-                                adpt2.Fill(ds2, "mc_production");
-
-                                if (ds2.Tables[0].Rows.Count > 0)
-                                {
-                                    if (weight_type == "2")
-                                    {
-                                        textBox13.Text = e.Item.SubItems[4].Text;
-                                        textBox14.Text = e.Item.SubItems[4].Text;
-                                    }
-
-                                    textBox15.Text = ds2.Tables[0].Rows[0]["co_code"].ToString();
-                                    textBox16.Text = e.Item.SubItems[5].Text;
-                                    textBox17.Text = e.Item.SubItems[7].Text;
-                                    textBox18.Text = ds2.Tables[0].Rows[0]["prod_dnum"].ToString();
-
-                                    textBox9.Text = e.Item.SubItems[2].Text;
-                                    textBox10.Text = e.Item.SubItems[3].Text;
-                                }
-
-                                conn3.Close();
-
-                            }
-                        }
-                        catch (Exception ex)
-                        {
-                            // 로그를 작성할 내용
-                            string logMessage = $"[{DateTime.Now}] listView1_ItemSelectionChanged오류 : {ex} ";
-
-                            // 로그를 파일에 쓰기
-                            WriteLog(logFilePath, logMessage);
-                        }
 
                     }
                     if (weight_type == "2")
@@ -2204,242 +2046,17 @@ namespace label_program
                     return;
             }
 
-            bool erpSuccess = false;   // A 서버
-            bool erpSuccess2 = false;  // B 서버
-            string erpErrorMessage = "";
-            string erpErrorMessage2 = "";
-
-            // 1. A 서버 먼저 한 connection / 한 transaction 으로 처리
+            // ── new_erp 삭제(레거시 erp/erp2/local 대체) — prod_id 는 바코드(subitem[1]) ──
             try
             {
-                using (MySqlConnection erpConn = new MySqlConnection(ConnectionHelper.GetConnectionString("erp")))
-                {
-                    erpConn.Open();
-
-                    using (MySqlTransaction erpTran = erpConn.BeginTransaction())
-                    {
-                        try
-                        {
-                            string erp_query1 = @"
-                            UPDATE mc_production
-                               SET prod_delflag = '1'
-                             WHERE prod_id = @prod_id";
-
-                            using (MySqlCommand cmd1 = new MySqlCommand(erp_query1, erpConn, erpTran))
-                            {
-                                cmd1.Parameters.AddWithValue("@prod_id", prod_id);
-                                cmd1.ExecuteNonQuery();
-                            }
-
-                            string erp_query2 = @"
-                            UPDATE mc_productionstock
-                               SET prod_rflag = '8'
-                             WHERE prod_code = @prod_code";
-
-                            using (MySqlCommand cmd2 = new MySqlCommand(erp_query2, erpConn, erpTran))
-                            {
-                                cmd2.Parameters.AddWithValue("@prod_code", prod_id);
-                                cmd2.ExecuteNonQuery();
-                            }
-
-                            string erp_query3 = @"
-                            INSERT INTO mc_productiondelete
-                            SET prod_id = @prod_id,
-                                write_name = @write_name,
-                                write_date = NOW(),
-                                server_transfer_fg = 'Y'";
-
-                            using (MySqlCommand cmd3 = new MySqlCommand(erp_query3, erpConn, erpTran))
-                            {
-                                cmd3.Parameters.AddWithValue("@prod_id", prod_id);
-                                cmd3.Parameters.AddWithValue("@write_name", write_name);
-                                cmd3.ExecuteNonQuery();
-                            }
-
-                            erpTran.Commit();
-                            erpSuccess = true;
-                        }
-                        catch (Exception ex)
-                        {
-                            try
-                            {
-                                erpTran.Rollback();
-                            }
-                            catch { }
-
-                            erpSuccess = false;
-                            erpErrorMessage = ex.ToString();
-                        }
-                    }
-                }
+                var _repo = new NewErpRepository(ConnectionHelper.GetConnectionString("local"), GlobalVariables.com_type);
+                _repo.DeleteLabelAsync(prod_id, null, write_name).GetAwaiter().GetResult();
             }
-            catch (Exception ex)
+            catch (Exception _ex)
             {
-                erpSuccess = false;
-                erpErrorMessage = ex.ToString();
+                Console.WriteLine("new_erp 삭제 실패: " + _ex);
             }
 
-            // 2. B 서버도 한 connection / 한 transaction 으로 처리
-            try
-            {
-                using (MySqlConnection erpConn2 = new MySqlConnection(ConnectionHelper.GetConnectionString("erp2")))
-                {
-                    erpConn2.Open();
-
-                    using (MySqlTransaction erpTran2 = erpConn2.BeginTransaction())
-                    {
-                        try
-                        {
-                            string erp2_query1 = @"
-                            UPDATE mc_production2
-                               SET prod_delflag = '1'
-                             WHERE prod_id = @prod_id";
-
-                            using (MySqlCommand cmd1 = new MySqlCommand(erp2_query1, erpConn2, erpTran2))
-                            {
-                                cmd1.Parameters.AddWithValue("@prod_id", prod_id);
-                                cmd1.ExecuteNonQuery();
-                            }
-
-                            string erp2_query2 = @"
-                            UPDATE mc_productionstock2
-                               SET prod_rflag = '8'
-                             WHERE prod_code = @prod_code";
-
-                            using (MySqlCommand cmd2 = new MySqlCommand(erp2_query2, erpConn2, erpTran2))
-                            {
-                                cmd2.Parameters.AddWithValue("@prod_code", prod_id);
-                                cmd2.ExecuteNonQuery();
-                            }
-
-                            string erp2_query3 = @"
-                            INSERT INTO mc_productiondelete
-                            SET prod_id = @prod_id,
-                                write_name = @write_name,
-                                write_date = NOW(),
-                                server_transfer_fg = 'Y'";
-
-                            using (MySqlCommand cmd3 = new MySqlCommand(erp2_query3, erpConn2, erpTran2))
-                            {
-                                cmd3.Parameters.AddWithValue("@prod_id", prod_id);
-                                cmd3.Parameters.AddWithValue("@write_name", write_name);
-                                cmd3.ExecuteNonQuery();
-                            }
-
-                            erpTran2.Commit();
-                            erpSuccess2 = true;
-                        }
-                        catch (Exception ex)
-                        {
-                            try
-                            {
-                                erpTran2.Rollback();
-                            }
-                            catch { }
-
-                            erpSuccess2 = false;
-                            erpErrorMessage2 = ex.ToString();
-                        }
-                    }
-                }
-            }
-            catch (Exception ex)
-            {
-                erpSuccess2 = false;
-                erpErrorMessage2 = ex.ToString();
-            }
-
-            try
-            {
-                // 3. 로컬은 무조건 한 connection / 한 transaction 으로 처리
-                //    A/B 서버 성공 여부에 따라 server_transfer_fg, server_transfer_fg2 저장
-                using (MySqlConnection localConn = new MySqlConnection(Conn))
-                {
-                    localConn.Open();
-
-                    using (MySqlTransaction localTran = localConn.BeginTransaction())
-                    {
-                        try
-                        {
-                            string local_query1 = @"
-                            UPDATE mc_production
-                               SET prod_delflag = '1'
-                             WHERE prod_id = @prod_id";
-
-                            using (MySqlCommand cmd1 = new MySqlCommand(local_query1, localConn, localTran))
-                            {
-                                cmd1.Parameters.AddWithValue("@prod_id", prod_id);
-                                cmd1.ExecuteNonQuery();
-                            }
-
-                            string local_query2 = @"
-                            UPDATE mc_productionstock
-                               SET prod_rflag = '8'
-                             WHERE prod_code = @prod_code";
-
-                            using (MySqlCommand cmd2 = new MySqlCommand(local_query2, localConn, localTran))
-                            {
-                                cmd2.Parameters.AddWithValue("@prod_code", prod_id);
-                                cmd2.ExecuteNonQuery();
-                            }
-
-                            string local_query3 = @"
-                            INSERT INTO mc_productiondelete
-                            SET prod_id = @prod_id,
-                                write_name = @write_name,
-                                write_date = NOW(),
-                                server_transfer_fg = @server_transfer_fg,
-                                server_transfer_fg2 = @server_transfer_fg2";
-
-                            using (MySqlCommand cmd3 = new MySqlCommand(local_query3, localConn, localTran))
-                            {
-                                cmd3.Parameters.AddWithValue("@prod_id", prod_id);
-                                cmd3.Parameters.AddWithValue("@write_name", write_name);
-                                cmd3.Parameters.AddWithValue("@server_transfer_fg", erpSuccess ? "Y" : "N");
-                                cmd3.Parameters.AddWithValue("@server_transfer_fg2", erpSuccess2 ? "Y" : "N");
-                                cmd3.ExecuteNonQuery();
-                            }
-
-                            localTran.Commit();
-                        }
-                        catch (Exception ex)
-                        {
-                            try
-                            {
-                                localTran.Rollback();
-                            }
-                            catch { }
-
-                            throw new Exception("로컬 삭제 처리 실패", ex);
-                        }
-                    }
-                }
-
-                // 4. A/B 둘 중 하나라도 실패했으면 로그 남기고 로컬에는 N으로 남겨둠
-                if (!erpSuccess)
-                {
-                    string logMessage = $"[{DateTime.Now}] A서버 삭제 실패 / prod_id={prod_id} / {erpErrorMessage}";
-                    WriteLog(logFilePath, logMessage);
-                }
-
-                if (!erpSuccess2)
-                {
-                    string logMessage = $"[{DateTime.Now}] B서버 삭제 실패 / prod_id={prod_id} / {erpErrorMessage2}";
-                    WriteLog(logFilePath, logMessage);
-                }
-
-            }
-            catch (Exception ex)
-            {
-                string logMessage = $"[{DateTime.Now}] 삭제버튼 오류 / prod_id={prod_id} / {ex}";
-                WriteLog(logFilePath, logMessage);
-
-                alert_box alert_box = new alert_box("삭제 처리 중 오류가 발생했습니다.");
-                alert_box.StartPosition = FormStartPosition.CenterScreen;
-                alert_box.ShowDialog();
-
-                return;
-            }
 
             weight_type = "1";
             textBox13.ReadOnly = true;
@@ -2580,48 +2197,22 @@ namespace label_program
 
             try
             {
-                using (MySqlConnection mysqlConnection = new MySqlConnection(Conn))
+                // new_erp: 제품 기초정보(단가/생산제한/이미생산수/소비기한일수) — 레거시 mc_product/productpart/period 조인 대체.
+                //   pe_day(소비기한 일수)는 유통기한 기간 마스터(product_type.shelf_life_period_code→production_shelf_life_period.days)에서 동기화됨.
+                var _basicRepo = new NewErpRepository(ConnectionHelper.GetConnectionString("local"), GlobalVariables.com_type);
+                if (!_basicRepo.LoadProductBasics(pro_code, om_date2, prod_inum,
+                        out string _unitCost, out int _prodQtyLimit, out int _producedCount, out int _shelfLifeDays))
                 {
-
-                    mysqlConnection.Open();
-
-                    string selectQuery = $" SELECT p.pro_code, p.pro_samount, p.pro_camount, pp.prop_code, pp.prop_dweight, pe.pe_day, pp.prop_qty, count(prod.pro_code) AS prod_qty ";
-                    selectQuery += $" FROM mc_product as p ";
-                    selectQuery += $" INNER join mc_productpart as pp on p.prop_code = pp.prop_code ";
-                    selectQuery += $" INNER join mc_period as pe on p.pe_code = pe.pe_code ";
-                    selectQuery += $" LEFT JOIN mc_production AS prod ON p.pro_code = prod.pro_code AND prod.prod_date = '{om_date2}' AND prod.prod_inum = '{prod_inum}' and prod.prod_delflag = '0'";
-                    selectQuery += $" where p.pro_code = '{pro_code}' ";
-
-                    MySqlCommand selectCommand = new MySqlCommand(selectQuery, mysqlConnection);
-
-                    using (MySqlDataReader reader = selectCommand.ExecuteReader())
-                    {
-                        if (reader.HasRows)
-                        {
-                            while (reader.Read())
-                            {
-
-                                prod_punitcost = reader.GetString("pro_samount");
-                                prod_scost = reader.GetString("pro_camount");
-                                //prop_dweight = reader.GetDouble("prop_dweight");
-
-                                prop_qty = reader.GetString("prop_qty");
-                                prod_qty = reader.GetString("prod_qty");
-
-                                pe_day = reader.GetInt32("pe_day");
-                            }
-                        }
-                        else
-                        {
-                            alert_box alert_box = new alert_box("제품이 조회되지 않습니다.");
-                            alert_box.StartPosition = FormStartPosition.CenterScreen; // 화면 중앙에 폼을 위치시킵니다.
-                            alert_box.ShowDialog();
-                            return;
-                        }
-                    }
-                    mysqlConnection.Close();
-
+                    alert_box alert_box = new alert_box("제품이 조회되지 않습니다.");
+                    alert_box.StartPosition = FormStartPosition.CenterScreen; // 화면 중앙에 폼을 위치시킵니다.
+                    alert_box.ShowDialog();
+                    return;
                 }
+                prod_punitcost = _unitCost;
+                prod_scost = "0"; // 레거시 pro_camount — new_erp 미보유(#if false 경로에서만 사용)
+                prop_qty = _prodQtyLimit.ToString();
+                prod_qty = _producedCount.ToString();
+                pe_day = _shelfLifeDays;
             }
             catch (Exception ex)
             {
@@ -2644,11 +2235,12 @@ namespace label_program
 
                 try
                 {
-                    using (MySqlConnection sqlServerConnection = new MySqlConnection(ConnectionHelper.GetConnectionString("erp")))
+                    using (MySqlConnection sqlServerConnection = new MySqlConnection(ConnectionHelper.GetConnectionString("local")))
                     {
                         sqlServerConnection.Open();
 
-                        string query = $"SELECT prod_barcode from mc_production where prod_id = '{prod_id}' ";
+                        // new_erp: prod_id(subitem[1]) 는 바코드. 존재확인 겸 barcode 획득.
+                        string query = $"SELECT barcode from production_stock where barcode = '{prod_id}' and delete_flag=0 limit 1 ";
 
                         MySqlCommand command = new MySqlCommand(query, sqlServerConnection);
 
@@ -2657,195 +2249,16 @@ namespace label_program
 
                             if (reader.Read()) // 데이터가 있는지 확인
                             {
-                                barcode = reader["prod_barcode"].ToString();
+                                barcode = reader["barcode"].ToString();
 
-                                bool erpSuccess = false;   // A 서버
-                                bool erpSuccess2 = false;  // B 서버
-                                string erpErrorMessage = "";
-                                string erpErrorMessage2 = "";
-
-                                // 1. A 서버 처리
+                                // ── new_erp 냉동전환(레거시 erp/erp2 이중쓰기 대체) ──
                                 try
                                 {
-                                    using (MySqlConnection erpConn = new MySqlConnection(ConnectionHelper.GetConnectionString("erp")))
-                                    {
-                                        erpConn.Open();
-
-                                        using (MySqlTransaction erpTran = erpConn.BeginTransaction())
-                                        {
-                                            try
-                                            {
-                                                string erp_query1 = @"
-                                                UPDATE mc_production SET
-                                                    pro_code = @pro_code,
-                                                    prod_conversion = '3',
-                                                    prod_iceflag = '1',
-                                                    prod_period = @prod_period
-                                                WHERE prod_id = @prod_id";
-
-                                                using (MySqlCommand command1 = new MySqlCommand(erp_query1, erpConn, erpTran))
-                                                {
-                                                    command1.Parameters.AddWithValue("@pro_code", textBox9.Text);
-                                                    command1.Parameters.AddWithValue("@prod_period", prod_period);
-                                                    command1.Parameters.AddWithValue("@prod_id", prod_id);
-                                                    command1.ExecuteNonQuery();
-                                                }
-
-                                                string erp_query2 = @"
-                                                UPDATE mc_productionstock SET
-                                                    pro_code = @pro_code
-                                                WHERE prod_code = @prod_code";
-
-                                                using (MySqlCommand command2 = new MySqlCommand(erp_query2, erpConn, erpTran))
-                                                {
-                                                    command2.Parameters.AddWithValue("@pro_code", textBox9.Text);
-                                                    command2.Parameters.AddWithValue("@prod_code", prod_id);
-                                                    command2.ExecuteNonQuery();
-                                                }
-
-                                                string erp_query3 = @"
-                                                INSERT INTO mc_production_conversion SET
-                                                    mpc_flag = '3',
-                                                    prod_id = @prod_id,
-                                                    prod_area = @prod_area,
-                                                    prod_barcode = @prod_barcode,
-                                                    prod_iceflag = '1',
-                                                    prod_conversion_date = @prod_conversion_date,
-                                                    write_date = NOW()";
-
-                                                using (MySqlCommand command3 = new MySqlCommand(erp_query3, erpConn, erpTran))
-                                                {
-                                                    command3.Parameters.AddWithValue("@prod_id", prod_id);
-                                                    command3.Parameters.AddWithValue("@prod_area", prod_area);
-                                                    command3.Parameters.AddWithValue("@prod_barcode", barcode);
-                                                    command3.Parameters.AddWithValue("@prod_conversion_date", om_date2);
-                                                    command3.ExecuteNonQuery();
-                                                }
-
-                                                erpTran.Commit();
-                                                erpSuccess = true;
-                                            }
-                                            catch (Exception ex)
-                                            {
-                                                try
-                                                {
-                                                    erpTran.Rollback();
-                                                }
-                                                catch { }
-
-                                                erpSuccess = false;
-                                                erpErrorMessage = ex.ToString();
-                                            }
-                                        }
-                                    }
+                                    var _repo = new NewErpRepository(ConnectionHelper.GetConnectionString("local"), GlobalVariables.com_type);
+                                    _repo.ConvertFrozenAsync(barcode).GetAwaiter().GetResult();
                                 }
-                                catch (Exception ex)
-                                {
-                                    erpSuccess = false;
-                                    erpErrorMessage = ex.ToString();
-                                }
+                                catch (Exception _ex) { Console.WriteLine("new_erp 냉동전환 실패: " + _ex); }
 
-                                // 2. B 서버 처리
-                                try
-                                {
-                                    using (MySqlConnection erpConn2 = new MySqlConnection(ConnectionHelper.GetConnectionString("erp2")))
-                                    {
-                                        erpConn2.Open();
-
-                                        using (MySqlTransaction erpTran2 = erpConn2.BeginTransaction())
-                                        {
-                                            try
-                                            {
-                                                string erp2_query1 = @"
-                                                UPDATE mc_production2 SET
-                                                    pro_code = @pro_code,
-                                                    prod_conversion = '3',
-                                                    prod_iceflag = '1',
-                                                    prod_period = @prod_period
-                                                WHERE prod_id = @prod_id";
-
-                                                using (MySqlCommand command1 = new MySqlCommand(erp2_query1, erpConn2, erpTran2))
-                                                {
-                                                    command1.Parameters.AddWithValue("@pro_code", textBox9.Text);
-                                                    command1.Parameters.AddWithValue("@prod_period", prod_period);
-                                                    command1.Parameters.AddWithValue("@prod_id", prod_id);
-                                                    command1.ExecuteNonQuery();
-                                                }
-
-                                                string erp2_query2 = @"
-                                                UPDATE mc_productionstock2 SET
-                                                    pro_code = @pro_code
-                                                WHERE prod_code = @prod_code";
-
-                                                using (MySqlCommand command2 = new MySqlCommand(erp2_query2, erpConn2, erpTran2))
-                                                {
-                                                    command2.Parameters.AddWithValue("@pro_code", textBox9.Text);
-                                                    command2.Parameters.AddWithValue("@prod_code", prod_id);
-                                                    command2.ExecuteNonQuery();
-                                                }
-
-                                                string erp2_query3 = @"
-                                                INSERT INTO mc_production_conversion SET
-                                                    mpc_flag = '3',
-                                                    prod_id = @prod_id,
-                                                    prod_area = @prod_area,
-                                                    prod_barcode = @prod_barcode,
-                                                    prod_iceflag = '1',
-                                                    prod_conversion_date = @prod_conversion_date,
-                                                    write_date = NOW()";
-
-                                                using (MySqlCommand command3 = new MySqlCommand(erp2_query3, erpConn2, erpTran2))
-                                                {
-                                                    command3.Parameters.AddWithValue("@prod_id", prod_id);
-                                                    command3.Parameters.AddWithValue("@prod_area", prod_area);
-                                                    command3.Parameters.AddWithValue("@prod_barcode", barcode);
-                                                    command3.Parameters.AddWithValue("@prod_conversion_date", om_date2);
-                                                    command3.ExecuteNonQuery();
-                                                }
-
-                                                erpTran2.Commit();
-                                                erpSuccess2 = true;
-                                            }
-                                            catch (Exception ex)
-                                            {
-                                                try
-                                                {
-                                                    erpTran2.Rollback();
-                                                }
-                                                catch { }
-
-                                                erpSuccess2 = false;
-                                                erpErrorMessage2 = ex.ToString();
-                                            }
-                                        }
-                                    }
-                                }
-                                catch (Exception ex)
-                                {
-                                    erpSuccess2 = false;
-                                    erpErrorMessage2 = ex.ToString();
-                                }
-
-                                // 3. 실패 로그만 남김
-                                if (!erpSuccess)
-                                {
-                                    string logMessage = $"[{DateTime.Now}] A 서버 변환 실패 / prod_id={prod_id} / {erpErrorMessage}";
-                                    WriteLog(logFilePath, logMessage);
-                                }
-
-                                if (!erpSuccess2)
-                                {
-                                    string logMessage = $"[{DateTime.Now}] B 서버 변환 실패 / prod_id={prod_id} / {erpErrorMessage2}";
-                                    WriteLog(logFilePath, logMessage);
-                                }
-
-                                // 4. 둘 중 하나라도 실패하면 안내만 표시
-                                if (!erpSuccess || !erpSuccess2)
-                                {
-                                    alert_box alert_box = new alert_box("서버 반영 중 일부가 실패했습니다. 필요하면 다시 실행해 주세요.");
-                                    alert_box.StartPosition = FormStartPosition.CenterScreen;
-                                    alert_box.ShowDialog();
-                                }
 
                                 string filePath = @"barcode_img\" + barcode + ".png"; // 확인할 파일 경로
 
@@ -2972,177 +2385,6 @@ namespace label_program
                     return;
                 }
 
-                if (textBox2.Text == "재공품")
-                {
-                    try
-                    {
-                        using (MySqlConnection productConnection = new MySqlConnection(Conn))
-                        {
-
-                            productConnection.Open();
-
-                            string selectQuery = $" SELECT om.bu_code, om.fa_code, os.cc_name, os.os_age, os.mm_no, om.co_scode, om.om_method FROM mc_ordermain AS om ";
-                            selectQuery += $" INNER JOIN mc_ordersub AS os ON om.om_code = os.om_code  ";
-                            selectQuery += $" WHERE om.om_code = '{om_code}' AND os.os_no = '{os_no}' ";
-
-                            MySqlCommand productCommand = new MySqlCommand(selectQuery, productConnection);
-
-
-                            using (MySqlDataReader pro_row = productCommand.ExecuteReader())
-                            {
-                                if (pro_row.HasRows)
-                                {
-                                    while (pro_row.Read())
-                                    {
-                                        bu_code = pro_row.GetString("bu_code");
-                                        fa_code = pro_row.GetString("fa_code");
-                                        cc_name = pro_row.GetString("cc_name");
-
-                                        if (pro_row.GetString("os_age") is null)
-                                        {
-                                            os_age = "0";
-                                        }
-                                        else
-                                        {
-                                            os_age = pro_row.GetString("os_age");
-                                        }
-
-                                        mm_no = pro_row.GetString("mm_no");
-                                        co_scode = pro_row.GetString("co_scode");
-                                    }
-                                }
-                            }
-
-                            productConnection.Close();
-
-                        }
-                    }
-                    catch (Exception ex)
-                    {
-
-                        // 로그를 작성할 내용
-                        string logMessage = $"[{DateTime.Now}] DB 연결오류 : {ex.Message}";
-
-                        // 로그를 파일에 쓰기
-                        WriteLog(logFilePath, logMessage);
-                        return;
-
-                    }
-                }
-                else{ 
-
-                    try
-                    {
-                        using (MySqlConnection productConnection = new MySqlConnection(Conn))
-                        {
-
-                            productConnection.Open();
-
-                            string selectQuery = $" SELECT om.bu_code, om.fa_code, os.cc_name, os.os_age, os.mm_no, om.co_scode, psn.sn_number, om.om_method FROM mc_ordermain AS om ";
-                            selectQuery += $" INNER JOIN mc_ordersub AS os ON om.om_code = os.om_code  ";
-                            selectQuery += $" INNER JOIN mc_productserialnumbersub AS psn ON os.mm_no = psn.mm_no and om.fa_code = psn.fa_code AND psn.pro_code = '{pro_code}' ";
-                            selectQuery += $" WHERE om.om_code = '{om_code}' AND os.os_no = '{os_no}' ";
-
-                            MySqlCommand productCommand = new MySqlCommand(selectQuery, productConnection);
-
-
-                            using (MySqlDataReader pro_row = productCommand.ExecuteReader())
-                            {
-                                if (pro_row.HasRows)
-                                {
-                                    while (pro_row.Read())
-                                    {
-                                        bu_code = pro_row.GetString("bu_code");
-                                        fa_code = pro_row.GetString("fa_code");
-                                        cc_name = pro_row.GetString("cc_name");
-
-                                        if (pro_row.GetString("os_age") is null)
-                                        {
-                                            os_age = "0";
-                                        }
-                                        else
-                                        {
-                                            os_age = pro_row.GetString("os_age");
-                                        }
-
-                                        mm_no = pro_row.GetString("mm_no");
-                                        co_scode = pro_row.GetString("co_scode");
-                                        sn_number = pro_row.GetString("sn_number");
-                                    }
-                                }
-                                else
-                                {
-                                    alert_box alert_box = new alert_box("지시서: " + om_code + "-" + os_no + " 제품: " + pro_code + " 품목 보고번호가 없습니다.");
-                                    alert_box.StartPosition = FormStartPosition.CenterScreen; // 화면 중앙에 폼을 위치시킵니다.
-                                    alert_box.ShowDialog();
-
-                                    string check_cnt1 = "";
-                                    string check_cnt2 = "";
-
-                                    using (MySqlConnection checkcon = new MySqlConnection(Conn))
-                                    {
-                                        checkcon.Open();
-
-                                        string checksql = $" SELECT count(*) as cnt FROM mc_ordermain AS om ";
-                                        checksql += $" INNER JOIN mc_ordersub AS os ON om.om_code = os.om_code  ";
-                                        checksql += $" WHERE om.om_code = '{om_code}' AND os.os_no = '{os_no}' ";
-
-                                        MySqlCommand checkCommand = new MySqlCommand(checksql, checkcon);
-
-
-                                        using (MySqlDataReader check_row = checkCommand.ExecuteReader())
-                                        {
-                                            while (check_row.Read())
-                                            {
-                                                check_cnt1 = check_row.GetString("cnt");
-                                            }
-                                        }
-                                    }
-
-                                    using (MySqlConnection checkcon2 = new MySqlConnection(Conn))
-                                    {
-                                        checkcon2.Open();
-
-                                        string checksql2 = $" SELECT count(*) as cnt FROM mc_productserialnumbersub ";
-                                        checksql2 += $" WHERE pro_code = '{pro_code}'  ";
-
-                                        MySqlCommand checkCommand2 = new MySqlCommand(checksql2, checkcon2);
-
-                                        using (MySqlDataReader check_row2 = checkCommand2.ExecuteReader())
-                                        {
-                                            while (check_row2.Read())
-                                            {
-                                                check_cnt2 = check_row2.GetString("cnt");
-                                            }
-                                        }
-                                    }
-
-                                    // 로그를 작성할 내용
-                                    string logMessage = $"[{DateTime.Now}] 품목 보고번호 오류 : {selectQuery} cnt1 : {check_cnt1} cnt2 : {check_cnt2}";
-
-                                    // 로그를 파일에 쓰기
-                                    WriteLog(logFilePath, logMessage);
-
-                                    return;
-                                }
-                            }
-
-                            productConnection.Close();
-
-                        }
-                    }
-                    catch (Exception ex)
-                    {
-
-                        // 로그를 작성할 내용
-                        string logMessage = $"[{DateTime.Now}] 품목 보고번호 DB 연결오류 : {ex.Message}";
-
-                        // 로그를 파일에 쓰기
-                        WriteLog(logFilePath, logMessage);
-                        return;
-
-                    }
-                }
                 // 여기서 속지의 수만큼 for문 예정
 
                 int repeat_count = 1;
@@ -3158,39 +2400,17 @@ namespace label_program
                 for (int i = 0; i < repeat_count; i++)
                 {
 
+                    // new_erp: 로컬 식별자 = 바코드(subitem[1]). 레거시 mc_production prod_id 채번 제거 → 아래에서 prod_id_set = barcode.
                     string prod_id = "";
-                    using (MySqlConnection sqlServerConnection = new MySqlConnection(Conn))
-                    {
-                        sqlServerConnection.Open();
 
-                        string query = $"SELECT prod_id from mc_production where prod_date = '{om_date2}' order by prod_id desc limit 1  ";
-
-                        MySqlCommand command = new MySqlCommand(query, sqlServerConnection);
-
-                        object p_num = command.ExecuteScalar();
-
-                        if (p_num != null)
-                        {
-                            long incrementedNum = long.Parse(p_num.ToString()) + 1;
-                            prod_id = incrementedNum.ToString();
-                        }
-                        else
-                        {
-                            prod_id = pc_no + "" + om_date2 + "0001";
-
-                        }
-                        sqlServerConnection.Close();
-
-                    }
-
+                    // 바코드 순번(prod_num): 같은 생산일자·제품코드로 이미 발급된 라벨 수 + 1 (new_erp production_stock 기준)
                     string prod_num = "";
 
-
-                    using (MySqlConnection sqlServerConnection = new MySqlConnection(Conn))
+                    using (MySqlConnection sqlServerConnection = new MySqlConnection(ConnectionHelper.GetConnectionString("local")))
                     {
                         sqlServerConnection.Open();
 
-                        string query = $"SELECT count(pro_code) as cnt from mc_production where prod_date = '{om_date2}' AND pro_code = '{pro_code}'";
+                        string query = $"SELECT count(*) as cnt from production_stock where produced_date = '{NewErpRepository.ToIsoDate(om_date2)}' AND product_code = '{pro_code}' AND delete_flag = 0";
 
                         MySqlCommand command = new MySqlCommand(query, sqlServerConnection);
 
@@ -3258,7 +2478,7 @@ namespace label_program
                     DateTime currentTime = DateTime.Now;
                     string prod_time = currentTime.ToString("HHmm"); // "HH"는 24시간 형식으로 시간을 나타내며, "mm"은 분을 나타냅니다.
 
-                    prod_id_set = prod_id;
+                    prod_id_set = barcode; // new_erp: 로컬 식별자 = 바코드(삭제/조회 키)
 
                     if (length == 34)
                     {
@@ -3274,473 +2494,36 @@ namespace label_program
                             prod_cate = "2";
                         }
 
-                        bool erpSuccess = false;   // A 서버
-                        bool erpSuccess2 = false;  // B 서버
-                        string erpErrorMessage = "";
-                        string erpErrorMessage2 = "";
-
-                        // 1. A 서버 등록
+                        // ── new_erp 발급(레거시 erp/erp2 이중쓰기 + 로컬 mc_production 대체) ──
                         try
                         {
-                            using (MySqlConnection erpConn = new MySqlConnection(ConnectionHelper.GetConnectionString("erp")))
+                            var _repo = new NewErpRepository(ConnectionHelper.GetConnectionString("local"), GlobalVariables.com_type);
+                            int _rid, _pid, _agem; _repo.ResolveWorkOrderByTrace(prod_inum, out _rid, out _pid, out _agem);
+                            _repo.IssueLabelAsync(new IssueRequest
                             {
-                                erpConn.Open();
-
-                                using (MySqlTransaction erpTran = erpConn.BeginTransaction())
-                                {
-                                    try
-                                    {
-                                        string erp_query1 = @"
-                                        INSERT INTO mc_production SET
-                                            prod_id = @prod_id,
-                                            prod_date = @prod_date,
-                                            prod_time = @prod_time,
-                                            prod_cate = @prod_cate,
-                                            co_code = @co_code,
-                                            pro_code = @pro_code,
-                                            prod_barcode = @prod_barcode,
-                                            prod_qty = '1',
-                                            prod_weight = @prod_weight,
-                                            prod_inum = @prod_inum,
-                                            prod_punitcost = @prod_punitcost,
-                                            prod_pcost = @prod_pcost,
-                                            prod_scost = @prod_scost,
-                                            prod_period = @prod_period,
-                                            prod_totlabelflag = '0',
-                                            prod_labelname = @prod_labelname,
-                                            prod_delflag = '0',
-                                            prod_dnum = @prod_dnum,
-                                            bu_code = @bu_code,
-                                            fa_code = @fa_code,
-                                            prod_iceflag = @prod_iceflag,
-                                            prod_hajaflag = @prod_hajaflag,
-                                            prod_hajaprice = '0',
-                                            prod_dunitcost = '0',
-                                            prod_minuscost = '0',
-                                            prod_weightclass = @prod_weightclass,
-                                            co_code2 = @co_code2,
-                                            order_mid = @order_mid,
-                                            order_sid = @order_sid,
-                                            prod_age = @prod_age,
-                                            prod_cc_name = @prod_cc_name,
-                                            mm_no = @mm_no,
-                                            pro_label_code = @pro_label_code,
-                                            prod_area = @prod_area,
-                                            prod_warehouse = @prod_warehouse,
-                                            prod_conversion = @prod_conversion,
-                                            prod_conversion_date = @prod_conversion_date,
-                                            prod_landr = @prod_landr,
-                                            prod_expiration_date = @prod_expiration_date";
-
-                                        using (MySqlCommand cmd1 = new MySqlCommand(erp_query1, erpConn, erpTran))
-                                        {
-                                            cmd1.Parameters.AddWithValue("@prod_id", prod_id);
-                                            cmd1.Parameters.AddWithValue("@prod_date", om_date2);
-                                            cmd1.Parameters.AddWithValue("@prod_time", prod_time);
-                                            cmd1.Parameters.AddWithValue("@prod_cate", prod_cate);
-                                            cmd1.Parameters.AddWithValue("@co_code", co_code);
-                                            cmd1.Parameters.AddWithValue("@pro_code", pro_code);
-                                            cmd1.Parameters.AddWithValue("@prod_barcode", barcode);
-                                            cmd1.Parameters.AddWithValue("@prod_weight", prod_weight);
-                                            cmd1.Parameters.AddWithValue("@prod_inum", prod_inum);
-                                            cmd1.Parameters.AddWithValue("@prod_punitcost", prod_punitcost);
-                                            cmd1.Parameters.AddWithValue("@prod_pcost", prod_pcost);
-                                            cmd1.Parameters.AddWithValue("@prod_scost", prod_scost);
-                                            cmd1.Parameters.AddWithValue("@prod_period", prod_period);
-                                            cmd1.Parameters.AddWithValue("@prod_labelname", prod_labelname);
-                                            cmd1.Parameters.AddWithValue("@prod_dnum", prod_dnum);
-                                            cmd1.Parameters.AddWithValue("@bu_code", bu_code);
-                                            cmd1.Parameters.AddWithValue("@fa_code", fa_code);
-                                            cmd1.Parameters.AddWithValue("@prod_iceflag", prod_iceflag);
-                                            cmd1.Parameters.AddWithValue("@prod_hajaflag", prod_hajaflag);
-                                            cmd1.Parameters.AddWithValue("@prod_weightclass", cc_name);
-                                            cmd1.Parameters.AddWithValue("@co_code2", co_scode);
-                                            cmd1.Parameters.AddWithValue("@order_mid", om_code);
-                                            cmd1.Parameters.AddWithValue("@order_sid", os_no);
-                                            cmd1.Parameters.AddWithValue("@prod_age", os_age);
-                                            cmd1.Parameters.AddWithValue("@prod_cc_name", cc_name);
-                                            cmd1.Parameters.AddWithValue("@mm_no", mm_no);
-                                            cmd1.Parameters.AddWithValue("@pro_label_code", sn_number);
-                                            cmd1.Parameters.AddWithValue("@prod_area", prod_area);
-                                            cmd1.Parameters.AddWithValue("@prod_warehouse", prod_area);
-                                            cmd1.Parameters.AddWithValue("@prod_conversion", prod_conversion);
-                                            cmd1.Parameters.AddWithValue("@prod_conversion_date", prod_conversion_date);
-                                            cmd1.Parameters.AddWithValue("@prod_landr", prod_landr);
-                                            cmd1.Parameters.AddWithValue("@prod_expiration_date", expiration_date);
-                                            cmd1.ExecuteNonQuery();
-                                        }
-
-                                        string erp_query2 = @"
-                                        INSERT INTO mc_productionstock SET
-                                            prod_code = @prod_code,
-                                            pro_code = @pro_code,
-                                            pro_barcode = @pro_barcode,
-                                            prod_totlabel = '0',
-                                            prod_totdetaillabel = '0',
-                                            prod_rflag = '0',
-                                            prod_rdate = '',
-                                            prod_bdate = '',
-                                            prod_sdate = '',
-                                            prod_weight = @prod_weight,
-                                            co_code = @co_code,
-                                            mm_no = @mm_no,
-                                            fa_code = @fa_code,
-                                            pro_label_code = @pro_label_code,
-                                            prod_area = @prod_area,
-                                            prod_warehouse = @prod_warehouse";
-
-                                        using (MySqlCommand cmd2 = new MySqlCommand(erp_query2, erpConn, erpTran))
-                                        {
-                                            cmd2.Parameters.AddWithValue("@prod_code", prod_id);
-                                            cmd2.Parameters.AddWithValue("@pro_code", pro_code);
-                                            cmd2.Parameters.AddWithValue("@pro_barcode", barcode);
-                                            cmd2.Parameters.AddWithValue("@prod_weight", prod_weight);
-                                            cmd2.Parameters.AddWithValue("@co_code", co_code);
-                                            cmd2.Parameters.AddWithValue("@mm_no", mm_no);
-                                            cmd2.Parameters.AddWithValue("@fa_code", fa_code);
-                                            cmd2.Parameters.AddWithValue("@pro_label_code", sn_number);
-                                            cmd2.Parameters.AddWithValue("@prod_area", prod_area);
-                                            cmd2.Parameters.AddWithValue("@prod_warehouse", prod_area);
-                                            cmd2.ExecuteNonQuery();
-                                        }
-
-                                        erpTran.Commit();
-                                        erpSuccess = true;
-                                    }
-                                    catch (Exception ex)
-                                    {
-                                        try
-                                        {
-                                            erpTran.Rollback();
-                                        }
-                                        catch { }
-
-                                        erpSuccess = false;
-                                        erpErrorMessage = ex.ToString();
-                                    }
-                                }
-                            }
+                                ComType = GlobalVariables.com_type,
+                                Barcode = barcode,
+                                RawMeatRecordId = _rid,
+                                ProductCode = pro_code,
+                                WeightKg = Convert.ToString(prod_weight),
+                                ProducedDate = NewErpRepository.ToIsoDate(om_date2),
+                                PlantId = _pid,
+                                ProductReportCode = _repo.ResolveReportNumber(pro_code, _pid), // 품목보고번호(제품×가공장)
+                                IssuedBy = GlobalVariables.user_name,
+                                ShelfLifeDays = pe_day > 0 ? pe_day : (int?)null, // 소비기한 일수(레거시 pe_day)
+                                ExpirationDate = NewErpRepository.ToIsoDate(prod_period), // 소비기한 만료일(제조일 + pe_day)
+                                CounterpartyCode = co_code, // 농가 거래처코드(바코드 co_code 원천) → counterparty_legacy_code
+                                CarcassNo = prod_dnum,      // 도체번호 → carcass_no
+                                BGradeFlag = checkBox1.Checked, // 하자(B급) → b_grade_flag (레거시 prod_hajaflag)
+                                ProvisionalUnitCost = decimal.TryParse(prod_punitcost, out var _c) ? _c : (decimal?)null,
+                                AgeMonths = _agem > 0 ? _agem : (int?)null
+                            }).GetAwaiter().GetResult();
                         }
-                        catch (Exception ex)
+                        catch (Exception _ex)
                         {
-                            erpSuccess = false;
-                            erpErrorMessage = ex.ToString();
+                            Console.WriteLine("new_erp 발급 실패: " + _ex);
                         }
 
-                        // 2. B 서버 등록
-                        try
-                        {
-                            using (MySqlConnection erpConn2 = new MySqlConnection(ConnectionHelper.GetConnectionString("erp2")))
-                            {
-                                erpConn2.Open();
-
-                                using (MySqlTransaction erpTran2 = erpConn2.BeginTransaction())
-                                {
-                                    try
-                                    {
-                                        string erp2_query1 = @"
-                                        INSERT INTO mc_production2 SET
-                                            prod_id = @prod_id,
-                                            prod_date = @prod_date,
-                                            prod_time = @prod_time,
-                                            prod_cate = @prod_cate,
-                                            co_code = @co_code,
-                                            pro_code = @pro_code,
-                                            prod_barcode = @prod_barcode,
-                                            prod_qty = '1',
-                                            prod_weight = @prod_weight,
-                                            prod_inum = @prod_inum,
-                                            prod_punitcost = @prod_punitcost,
-                                            prod_pcost = @prod_pcost,
-                                            prod_scost = @prod_scost,
-                                            prod_period = @prod_period,
-                                            prod_totlabelflag = '0',
-                                            prod_labelname = @prod_labelname,
-                                            prod_delflag = '0',
-                                            prod_dnum = @prod_dnum,
-                                            bu_code = @bu_code,
-                                            fa_code = @fa_code,
-                                            prod_iceflag = @prod_iceflag,
-                                            prod_hajaflag = @prod_hajaflag,
-                                            prod_hajaprice = '0',
-                                            prod_dunitcost = '0',
-                                            prod_minuscost = '0',
-                                            prod_weightclass = @prod_weightclass,
-                                            co_code2 = @co_code2,
-                                            order_mid = @order_mid,
-                                            order_sid = @order_sid,
-                                            prod_age = @prod_age,
-                                            prod_cc_name = @prod_cc_name,
-                                            mm_no = @mm_no,
-                                            pro_label_code = @pro_label_code,
-                                            prod_area = @prod_area,
-                                            prod_warehouse = @prod_warehouse,
-                                            prod_conversion = @prod_conversion,
-                                            prod_conversion_date = @prod_conversion_date,
-                                            prod_landr = @prod_landr,
-                                            prod_expiration_date = @prod_expiration_date";
-
-                                        using (MySqlCommand cmd1 = new MySqlCommand(erp2_query1, erpConn2, erpTran2))
-                                        {
-                                            cmd1.Parameters.AddWithValue("@prod_id", prod_id);
-                                            cmd1.Parameters.AddWithValue("@prod_date", om_date2);
-                                            cmd1.Parameters.AddWithValue("@prod_time", prod_time);
-                                            cmd1.Parameters.AddWithValue("@prod_cate", prod_cate);
-                                            cmd1.Parameters.AddWithValue("@co_code", co_code);
-                                            cmd1.Parameters.AddWithValue("@pro_code", pro_code);
-                                            cmd1.Parameters.AddWithValue("@prod_barcode", barcode);
-                                            cmd1.Parameters.AddWithValue("@prod_weight", prod_weight);
-                                            cmd1.Parameters.AddWithValue("@prod_inum", prod_inum);
-                                            cmd1.Parameters.AddWithValue("@prod_punitcost", prod_punitcost);
-                                            cmd1.Parameters.AddWithValue("@prod_pcost", prod_pcost);
-                                            cmd1.Parameters.AddWithValue("@prod_scost", prod_scost);
-                                            cmd1.Parameters.AddWithValue("@prod_period", prod_period);
-                                            cmd1.Parameters.AddWithValue("@prod_labelname", prod_labelname);
-                                            cmd1.Parameters.AddWithValue("@prod_dnum", prod_dnum);
-                                            cmd1.Parameters.AddWithValue("@bu_code", bu_code);
-                                            cmd1.Parameters.AddWithValue("@fa_code", fa_code);
-                                            cmd1.Parameters.AddWithValue("@prod_iceflag", prod_iceflag);
-                                            cmd1.Parameters.AddWithValue("@prod_hajaflag", prod_hajaflag);
-                                            cmd1.Parameters.AddWithValue("@prod_weightclass", cc_name);
-                                            cmd1.Parameters.AddWithValue("@co_code2", co_scode);
-                                            cmd1.Parameters.AddWithValue("@order_mid", om_code);
-                                            cmd1.Parameters.AddWithValue("@order_sid", os_no);
-                                            cmd1.Parameters.AddWithValue("@prod_age", os_age);
-                                            cmd1.Parameters.AddWithValue("@prod_cc_name", cc_name);
-                                            cmd1.Parameters.AddWithValue("@mm_no", mm_no);
-                                            cmd1.Parameters.AddWithValue("@pro_label_code", sn_number);
-                                            cmd1.Parameters.AddWithValue("@prod_area", prod_area);
-                                            cmd1.Parameters.AddWithValue("@prod_warehouse", prod_area);
-                                            cmd1.Parameters.AddWithValue("@prod_conversion", prod_conversion);
-                                            cmd1.Parameters.AddWithValue("@prod_conversion_date", prod_conversion_date);
-                                            cmd1.Parameters.AddWithValue("@prod_landr", prod_landr);
-                                            cmd1.Parameters.AddWithValue("@prod_expiration_date", expiration_date);
-                                            cmd1.ExecuteNonQuery();
-                                        }
-
-                                        string erp2_query2 = @"
-                                        INSERT INTO mc_productionstock2 SET
-                                            prod_code = @prod_code,
-                                            pro_code = @pro_code,
-                                            pro_barcode = @pro_barcode,
-                                            prod_totlabel = '0',
-                                            prod_totdetaillabel = '0',
-                                            prod_rflag = '0',
-                                            prod_rdate = '',
-                                            prod_bdate = '',
-                                            prod_sdate = '',
-                                            prod_weight = @prod_weight,
-                                            co_code = @co_code,
-                                            mm_no = @mm_no,
-                                            fa_code = @fa_code,
-                                            pro_label_code = @pro_label_code,
-                                            prod_area = @prod_area,
-                                            prod_warehouse = @prod_warehouse";
-
-                                        using (MySqlCommand cmd2 = new MySqlCommand(erp2_query2, erpConn2, erpTran2))
-                                        {
-                                            cmd2.Parameters.AddWithValue("@prod_code", prod_id);
-                                            cmd2.Parameters.AddWithValue("@pro_code", pro_code);
-                                            cmd2.Parameters.AddWithValue("@pro_barcode", barcode);
-                                            cmd2.Parameters.AddWithValue("@prod_weight", prod_weight);
-                                            cmd2.Parameters.AddWithValue("@co_code", co_code);
-                                            cmd2.Parameters.AddWithValue("@mm_no", mm_no);
-                                            cmd2.Parameters.AddWithValue("@fa_code", fa_code);
-                                            cmd2.Parameters.AddWithValue("@pro_label_code", sn_number);
-                                            cmd2.Parameters.AddWithValue("@prod_area", prod_area);
-                                            cmd2.Parameters.AddWithValue("@prod_warehouse", prod_area);
-                                            cmd2.ExecuteNonQuery();
-                                        }
-
-                                        erpTran2.Commit();
-                                        erpSuccess2 = true;
-                                    }
-                                    catch (Exception ex)
-                                    {
-                                        try
-                                        {
-                                            erpTran2.Rollback();
-                                        }
-                                        catch { }
-
-                                        erpSuccess2 = false;
-                                        erpErrorMessage2 = ex.ToString();
-                                    }
-                                }
-                            }
-                        }
-                        catch (Exception ex)
-                        {
-                            erpSuccess2 = false;
-                            erpErrorMessage2 = ex.ToString();
-                        }
-
-                        // 3. 로컬 등록은 항상 수행
-                        try
-                        {
-                            using (MySqlConnection localConn = new MySqlConnection(Conn))
-                            {
-                                localConn.Open();
-
-                                using (MySqlTransaction localTran = localConn.BeginTransaction())
-                                {
-                                    try
-                                    {
-                                        string local_query1 = @"
-                                        INSERT INTO mc_production SET
-                                            prod_id = @prod_id,
-                                            prod_date = @prod_date,
-                                            prod_time = @prod_time,
-                                            prod_cate = @prod_cate,
-                                            co_code = @co_code,
-                                            pro_code = @pro_code,
-                                            prod_barcode = @prod_barcode,
-                                            prod_qty = '1',
-                                            prod_weight = @prod_weight,
-                                            prod_inum = @prod_inum,
-                                            prod_punitcost = @prod_punitcost,
-                                            prod_pcost = @prod_pcost,
-                                            prod_scost = @prod_scost,
-                                            prod_period = @prod_period,
-                                            prod_totlabelflag = '0',
-                                            prod_labelname = @prod_labelname,
-                                            prod_delflag = '0',
-                                            prod_dnum = @prod_dnum,
-                                            bu_code = @bu_code,
-                                            fa_code = @fa_code,
-                                            prod_iceflag = @prod_iceflag,
-                                            prod_hajaflag = @prod_hajaflag,
-                                            prod_hajaprice = '0',
-                                            prod_dunitcost = '0',
-                                            prod_minuscost = '0',
-                                            prod_weightclass = @prod_weightclass,
-                                            co_code2 = @co_code2,
-                                            order_mid = @order_mid,
-                                            order_sid = @order_sid,
-                                            prod_age = @prod_age,
-                                            prod_cc_name = @prod_cc_name,
-                                            mm_no = @mm_no,
-                                            pro_label_code = @pro_label_code,
-                                            prod_area = @prod_area,
-                                            prod_warehouse = @prod_warehouse,
-                                            prod_conversion = @prod_conversion,
-                                            prod_conversion_date = @prod_conversion_date,
-                                            prod_landr = @prod_landr,
-                                            prod_expiration_date = @prod_expiration_date,
-                                            server_transfer_fg = @server_transfer_fg,
-                                            server_transfer_fg2 = @server_transfer_fg2";
-
-                                        using (MySqlCommand cmd1 = new MySqlCommand(local_query1, localConn, localTran))
-                                        {
-                                            cmd1.Parameters.AddWithValue("@prod_id", prod_id);
-                                            cmd1.Parameters.AddWithValue("@prod_date", om_date2);
-                                            cmd1.Parameters.AddWithValue("@prod_time", prod_time);
-                                            cmd1.Parameters.AddWithValue("@prod_cate", prod_cate);
-                                            cmd1.Parameters.AddWithValue("@co_code", co_code);
-                                            cmd1.Parameters.AddWithValue("@pro_code", pro_code);
-                                            cmd1.Parameters.AddWithValue("@prod_barcode", barcode);
-                                            cmd1.Parameters.AddWithValue("@prod_weight", prod_weight);
-                                            cmd1.Parameters.AddWithValue("@prod_inum", prod_inum);
-                                            cmd1.Parameters.AddWithValue("@prod_punitcost", prod_punitcost);
-                                            cmd1.Parameters.AddWithValue("@prod_pcost", prod_pcost);
-                                            cmd1.Parameters.AddWithValue("@prod_scost", prod_scost);
-                                            cmd1.Parameters.AddWithValue("@prod_period", prod_period);
-                                            cmd1.Parameters.AddWithValue("@prod_labelname", prod_labelname);
-                                            cmd1.Parameters.AddWithValue("@prod_dnum", prod_dnum);
-                                            cmd1.Parameters.AddWithValue("@bu_code", bu_code);
-                                            cmd1.Parameters.AddWithValue("@fa_code", fa_code);
-                                            cmd1.Parameters.AddWithValue("@prod_iceflag", prod_iceflag);
-                                            cmd1.Parameters.AddWithValue("@prod_hajaflag", prod_hajaflag);
-                                            cmd1.Parameters.AddWithValue("@prod_weightclass", cc_name);
-                                            cmd1.Parameters.AddWithValue("@co_code2", co_scode);
-                                            cmd1.Parameters.AddWithValue("@order_mid", om_code);
-                                            cmd1.Parameters.AddWithValue("@order_sid", os_no);
-                                            cmd1.Parameters.AddWithValue("@prod_age", os_age);
-                                            cmd1.Parameters.AddWithValue("@prod_cc_name", cc_name);
-                                            cmd1.Parameters.AddWithValue("@mm_no", mm_no);
-                                            cmd1.Parameters.AddWithValue("@pro_label_code", sn_number);
-                                            cmd1.Parameters.AddWithValue("@prod_area", prod_area);
-                                            cmd1.Parameters.AddWithValue("@prod_warehouse", prod_area);
-                                            cmd1.Parameters.AddWithValue("@prod_conversion", prod_conversion);
-                                            cmd1.Parameters.AddWithValue("@prod_conversion_date", prod_conversion_date);
-                                            cmd1.Parameters.AddWithValue("@prod_landr", prod_landr);
-                                            cmd1.Parameters.AddWithValue("@prod_expiration_date", expiration_date);
-                                            cmd1.Parameters.AddWithValue("@server_transfer_fg", erpSuccess ? "Y" : "N");
-                                            cmd1.Parameters.AddWithValue("@server_transfer_fg2", erpSuccess2 ? "Y" : "N");
-                                            cmd1.ExecuteNonQuery();
-                                        }
-
-                                        string local_query2 = @"
-                                        INSERT INTO mc_productionstock SET
-                                            prod_code = @prod_code,
-                                            pro_code = @pro_code,
-                                            pro_barcode = @pro_barcode,
-                                            prod_totlabel = '0',
-                                            prod_totdetaillabel = '0',
-                                            prod_rflag = '0',
-                                            prod_rdate = '',
-                                            prod_bdate = '',
-                                            prod_sdate = '',
-                                            prod_weight = @prod_weight,
-                                            co_code = @co_code,
-                                            mm_no = @mm_no,
-                                            fa_code = @fa_code,
-                                            pro_label_code = @pro_label_code,
-                                            prod_area = @prod_area,
-                                            prod_warehouse = @prod_warehouse,
-                                            server_transfer_fg = @server_transfer_fg,
-                                            server_transfer_fg2 = @server_transfer_fg2";
-
-                                        using (MySqlCommand cmd2 = new MySqlCommand(local_query2, localConn, localTran))
-                                        {
-                                            cmd2.Parameters.AddWithValue("@prod_code", prod_id);
-                                            cmd2.Parameters.AddWithValue("@pro_code", pro_code);
-                                            cmd2.Parameters.AddWithValue("@pro_barcode", barcode);
-                                            cmd2.Parameters.AddWithValue("@prod_weight", prod_weight);
-                                            cmd2.Parameters.AddWithValue("@co_code", co_code);
-                                            cmd2.Parameters.AddWithValue("@mm_no", mm_no);
-                                            cmd2.Parameters.AddWithValue("@fa_code", fa_code);
-                                            cmd2.Parameters.AddWithValue("@pro_label_code", sn_number);
-                                            cmd2.Parameters.AddWithValue("@prod_area", prod_area);
-                                            cmd2.Parameters.AddWithValue("@prod_warehouse", prod_area);
-                                            cmd2.Parameters.AddWithValue("@server_transfer_fg", erpSuccess ? "Y" : "N");
-                                            cmd2.Parameters.AddWithValue("@server_transfer_fg2", erpSuccess2 ? "Y" : "N");
-                                            cmd2.ExecuteNonQuery();
-                                        }
-
-                                        localTran.Commit();
-                                    }
-                                    catch (Exception ex)
-                                    {
-                                        try
-                                        {
-                                            localTran.Rollback();
-                                        }
-                                        catch { }
-
-                                        throw new Exception("로컬 등록 처리 실패", ex);
-                                    }
-                                }
-                            }
-
-                            if (!erpSuccess)
-                            {
-                                string logMessage = $"[{DateTime.Now}] A서버 등록 실패 / prod_id={prod_id} / {erpErrorMessage}";
-                                WriteLog(logFilePath, logMessage);
-                            }
-
-                            if (!erpSuccess2)
-                            {
-                                string logMessage = $"[{DateTime.Now}] B서버 등록 실패 / prod_id={prod_id} / {erpErrorMessage2}";
-                                WriteLog(logFilePath, logMessage);
-                            }
-                        }
-                        catch (Exception ex)
-                        {
-                            string logMessage = $"[{DateTime.Now}] 등록 오류 / prod_id={prod_id} / {ex}";
-                            WriteLog(logFilePath, logMessage);
-                            throw;
-                        }
 
                         string filePath = @"barcode_img\" + barcode + ".png"; // 확인할 파일 경로
 
@@ -4043,643 +2826,17 @@ namespace label_program
 
             string prod_date = dateTimePicker1.Value.ToString("yyyyMMdd");
 
-            //생산된 제품 누락 검사
+            // new_erp: 누락(pending) 재전송 — 발급/삭제 pending 을 새 ERP 로 재전송(바코드 멱등). 레거시 server_transfer_fg 스캔 대체.
             try
             {
-                using (MySqlConnection mysqlConnection = new MySqlConnection(Conn))
-                {
-                    mysqlConnection.Open();
-
-                    string selectQuery = @"
-                    SELECT *
-                    FROM mc_production
-                    WHERE prod_date = @prod_date
-                      AND (server_transfer_fg = 'N' OR server_transfer_fg2 = 'N')";
-
-                    using (MySqlCommand selectCommand = new MySqlCommand(selectQuery, mysqlConnection))
-                    {
-                        selectCommand.Parameters.AddWithValue("@prod_date", prod_date);
-
-                        using (MySqlDataReader reader = selectCommand.ExecuteReader())
-                        {
-                            while (reader.Read())
-                            {
-                                string prodId = reader["prod_id"].ToString();
-                                string transferFgA = reader["server_transfer_fg"].ToString();
-                                string transferFgB = reader["server_transfer_fg2"].ToString();
-
-                                try
-                                {
-                                    bool erpSuccessA = false;
-                                    bool erpSuccessB = false;
-
-                                    // A 서버 재시도
-                                    if (transferFgA == "N")
-                                    {
-                                        try
-                                        {
-                                            using (MySqlConnection erpConn = new MySqlConnection(ConnectionHelper.GetConnectionString("erp")))
-                                            {
-                                                erpConn.Open();
-
-                                                using (MySqlTransaction erpTran = erpConn.BeginTransaction())
-                                                {
-                                                    try
-                                                    {
-                                                        string erpQuery1 = @"
-                                                        INSERT INTO mc_production SET
-                                                            prod_id = @prod_id,
-                                                            prod_date = @prod_date,
-                                                            prod_time = @prod_time,
-                                                            prod_cate = @prod_cate,
-                                                            co_code = @co_code,
-                                                            pro_code = @pro_code,
-                                                            prod_barcode = @prod_barcode,
-                                                            prod_qty = '1',
-                                                            prod_weight = @prod_weight,
-                                                            prod_inum = @prod_inum,
-                                                            prod_punitcost = @prod_punitcost,
-                                                            prod_pcost = @prod_pcost,
-                                                            prod_scost = @prod_scost,
-                                                            prod_period = @prod_period,
-                                                            prod_totlabelflag = '0',
-                                                            prod_labelname = @prod_labelname,
-                                                            prod_delflag = '0',
-                                                            prod_dnum = @prod_dnum,
-                                                            bu_code = @bu_code,
-                                                            fa_code = @fa_code,
-                                                            prod_iceflag = @prod_iceflag,
-                                                            prod_hajaflag = @prod_hajaflag,
-                                                            prod_hajaprice = '0',
-                                                            prod_dunitcost = '0',
-                                                            prod_minuscost = '0',
-                                                            prod_weightclass = @prod_weightclass,
-                                                            co_code2 = @co_code2,
-                                                            order_mid = @order_mid,
-                                                            order_sid = @order_sid,
-                                                            prod_age = @prod_age,
-                                                            prod_cc_name = @prod_cc_name,
-                                                            mm_no = @mm_no,
-                                                            pro_label_code = @pro_label_code,
-                                                            prod_area = @prod_area,
-                                                            prod_warehouse = @prod_warehouse,
-                                                            prod_conversion = @prod_conversion,
-                                                            prod_conversion_date = @prod_conversion_date,
-                                                            prod_landr = @prod_landr,
-                                                            prod_expiration_date = @prod_expiration_date";
-
-                                                        using (MySqlCommand command1 = new MySqlCommand(erpQuery1, erpConn, erpTran))
-                                                        {
-                                                            command1.Parameters.AddWithValue("@prod_id", reader["prod_id"]);
-                                                            command1.Parameters.AddWithValue("@prod_date", reader["prod_date"]);
-                                                            command1.Parameters.AddWithValue("@prod_time", reader["prod_time"]);
-                                                            command1.Parameters.AddWithValue("@prod_cate", reader["prod_cate"]);
-                                                            command1.Parameters.AddWithValue("@co_code", reader["co_code"]);
-                                                            command1.Parameters.AddWithValue("@pro_code", reader["pro_code"]);
-                                                            command1.Parameters.AddWithValue("@prod_barcode", reader["prod_barcode"]);
-                                                            command1.Parameters.AddWithValue("@prod_weight", reader["prod_weight"]);
-                                                            command1.Parameters.AddWithValue("@prod_inum", reader["prod_inum"]);
-                                                            command1.Parameters.AddWithValue("@prod_punitcost", reader["prod_punitcost"]);
-                                                            command1.Parameters.AddWithValue("@prod_pcost", reader["prod_pcost"]);
-                                                            command1.Parameters.AddWithValue("@prod_scost", reader["prod_scost"]);
-                                                            command1.Parameters.AddWithValue("@prod_period", reader["prod_period"]);
-                                                            command1.Parameters.AddWithValue("@prod_labelname", reader["prod_labelname"]);
-                                                            command1.Parameters.AddWithValue("@prod_dnum", reader["prod_dnum"]);
-                                                            command1.Parameters.AddWithValue("@bu_code", reader["bu_code"]);
-                                                            command1.Parameters.AddWithValue("@fa_code", reader["fa_code"]);
-                                                            command1.Parameters.AddWithValue("@prod_iceflag", reader["prod_iceflag"]);
-                                                            command1.Parameters.AddWithValue("@prod_hajaflag", reader["prod_hajaflag"]);
-                                                            command1.Parameters.AddWithValue("@prod_weightclass", reader["prod_weightclass"]);
-                                                            command1.Parameters.AddWithValue("@co_code2", reader["co_code2"]);
-                                                            command1.Parameters.AddWithValue("@order_mid", reader["order_mid"]);
-                                                            command1.Parameters.AddWithValue("@order_sid", reader["order_sid"]);
-                                                            command1.Parameters.AddWithValue("@prod_age", reader["prod_age"]);
-                                                            command1.Parameters.AddWithValue("@prod_cc_name", reader["prod_cc_name"]);
-                                                            command1.Parameters.AddWithValue("@mm_no", reader["mm_no"]);
-                                                            command1.Parameters.AddWithValue("@pro_label_code", reader["pro_label_code"]);
-                                                            command1.Parameters.AddWithValue("@prod_area", reader["prod_area"]);
-                                                            command1.Parameters.AddWithValue("@prod_warehouse", reader["prod_area"]);
-                                                            command1.Parameters.AddWithValue("@prod_conversion", reader["prod_conversion"]);
-                                                            command1.Parameters.AddWithValue("@prod_conversion_date", reader["prod_conversion_date"]);
-                                                            command1.Parameters.AddWithValue("@prod_landr", reader["prod_landr"]);
-                                                            command1.Parameters.AddWithValue("@prod_expiration_date", reader["prod_expiration_date"]);
-                                                            command1.ExecuteNonQuery();
-                                                        }
-
-                                                        string erpQuery2 = @"
-                                                        INSERT INTO mc_productionstock SET
-                                                            prod_code = @prod_code,
-                                                            pro_code = @pro_code,
-                                                            pro_barcode = @pro_barcode,
-                                                            prod_totlabel = '0',
-                                                            prod_totdetaillabel = '0',
-                                                            prod_rflag = '0',
-                                                            prod_rdate = '',
-                                                            prod_bdate = '',
-                                                            prod_sdate = '',
-                                                            prod_weight = @prod_weight,
-                                                            co_code = @co_code,
-                                                            mm_no = @mm_no,
-                                                            fa_code = @fa_code,
-                                                            pro_label_code = @pro_label_code,
-                                                            prod_area = @prod_area,
-                                                            prod_warehouse = @prod_warehouse";
-
-                                                        using (MySqlCommand command2 = new MySqlCommand(erpQuery2, erpConn, erpTran))
-                                                        {
-                                                            command2.Parameters.AddWithValue("@prod_code", reader["prod_id"]);
-                                                            command2.Parameters.AddWithValue("@pro_code", reader["pro_code"]);
-                                                            command2.Parameters.AddWithValue("@pro_barcode", reader["prod_barcode"]);
-                                                            command2.Parameters.AddWithValue("@prod_weight", reader["prod_weight"]);
-                                                            command2.Parameters.AddWithValue("@co_code", reader["co_code"]);
-                                                            command2.Parameters.AddWithValue("@mm_no", reader["mm_no"]);
-                                                            command2.Parameters.AddWithValue("@fa_code", reader["fa_code"]);
-                                                            command2.Parameters.AddWithValue("@pro_label_code", reader["pro_label_code"]);
-                                                            command2.Parameters.AddWithValue("@prod_area", reader["prod_area"]);
-                                                            command2.Parameters.AddWithValue("@prod_warehouse", reader["prod_area"]);
-                                                            command2.ExecuteNonQuery();
-                                                        }
-
-                                                        erpTran.Commit();
-                                                        erpSuccessA = true;
-                                                    }
-                                                    catch (Exception ex)
-                                                    {
-                                                        try
-                                                        {
-                                                            erpTran.Rollback();
-                                                        }
-                                                        catch { }
-
-                                                        erpSuccessA = false;
-                                                        string logMessage = $"[{DateTime.Now}] A 서버 등록 재시도 오류 / prod_id={prodId} / {ex}";
-                                                        WriteLog(logFilePath, logMessage);
-                                                    }
-                                                }
-                                            }
-                                        }
-                                        catch (Exception ex)
-                                        {
-                                            erpSuccessA = false;
-                                            string logMessage = $"[{DateTime.Now}] A 서버 연결 오류 / prod_id={prodId} / {ex}";
-                                            WriteLog(logFilePath, logMessage);
-                                        }
-                                    }
-                                    else
-                                    {
-                                        erpSuccessA = true;
-                                    }
-
-                                    // B 서버 재시도
-                                    if (transferFgB == "N")
-                                    {
-                                        try
-                                        {
-                                            using (MySqlConnection erpConn2 = new MySqlConnection(ConnectionHelper.GetConnectionString("erp2")))
-                                            {
-                                                erpConn2.Open();
-
-                                                using (MySqlTransaction erpTran2 = erpConn2.BeginTransaction())
-                                                {
-                                                    try
-                                                    {
-                                                        string erpQuery1_2 = @"
-                                                        INSERT INTO mc_production2 SET
-                                                            prod_id = @prod_id,
-                                                            prod_date = @prod_date,
-                                                            prod_time = @prod_time,
-                                                            prod_cate = @prod_cate,
-                                                            co_code = @co_code,
-                                                            pro_code = @pro_code,
-                                                            prod_barcode = @prod_barcode,
-                                                            prod_qty = '1',
-                                                            prod_weight = @prod_weight,
-                                                            prod_inum = @prod_inum,
-                                                            prod_punitcost = @prod_punitcost,
-                                                            prod_pcost = @prod_pcost,
-                                                            prod_scost = @prod_scost,
-                                                            prod_period = @prod_period,
-                                                            prod_totlabelflag = '0',
-                                                            prod_labelname = @prod_labelname,
-                                                            prod_delflag = '0',
-                                                            prod_dnum = @prod_dnum,
-                                                            bu_code = @bu_code,
-                                                            fa_code = @fa_code,
-                                                            prod_iceflag = @prod_iceflag,
-                                                            prod_hajaflag = @prod_hajaflag,
-                                                            prod_hajaprice = '0',
-                                                            prod_dunitcost = '0',
-                                                            prod_minuscost = '0',
-                                                            prod_weightclass = @prod_weightclass,
-                                                            co_code2 = @co_code2,
-                                                            order_mid = @order_mid,
-                                                            order_sid = @order_sid,
-                                                            prod_age = @prod_age,
-                                                            prod_cc_name = @prod_cc_name,
-                                                            mm_no = @mm_no,
-                                                            pro_label_code = @pro_label_code,
-                                                            prod_area = @prod_area,
-                                                            prod_warehouse = @prod_warehouse,
-                                                            prod_conversion = @prod_conversion,
-                                                            prod_conversion_date = @prod_conversion_date,
-                                                            prod_landr = @prod_landr,
-                                                            prod_expiration_date = @prod_expiration_date";
-
-                                                        using (MySqlCommand command1 = new MySqlCommand(erpQuery1_2, erpConn2, erpTran2))
-                                                        {
-                                                            command1.Parameters.AddWithValue("@prod_id", reader["prod_id"]);
-                                                            command1.Parameters.AddWithValue("@prod_date", reader["prod_date"]);
-                                                            command1.Parameters.AddWithValue("@prod_time", reader["prod_time"]);
-                                                            command1.Parameters.AddWithValue("@prod_cate", reader["prod_cate"]);
-                                                            command1.Parameters.AddWithValue("@co_code", reader["co_code"]);
-                                                            command1.Parameters.AddWithValue("@pro_code", reader["pro_code"]);
-                                                            command1.Parameters.AddWithValue("@prod_barcode", reader["prod_barcode"]);
-                                                            command1.Parameters.AddWithValue("@prod_weight", reader["prod_weight"]);
-                                                            command1.Parameters.AddWithValue("@prod_inum", reader["prod_inum"]);
-                                                            command1.Parameters.AddWithValue("@prod_punitcost", reader["prod_punitcost"]);
-                                                            command1.Parameters.AddWithValue("@prod_pcost", reader["prod_pcost"]);
-                                                            command1.Parameters.AddWithValue("@prod_scost", reader["prod_scost"]);
-                                                            command1.Parameters.AddWithValue("@prod_period", reader["prod_period"]);
-                                                            command1.Parameters.AddWithValue("@prod_labelname", reader["prod_labelname"]);
-                                                            command1.Parameters.AddWithValue("@prod_dnum", reader["prod_dnum"]);
-                                                            command1.Parameters.AddWithValue("@bu_code", reader["bu_code"]);
-                                                            command1.Parameters.AddWithValue("@fa_code", reader["fa_code"]);
-                                                            command1.Parameters.AddWithValue("@prod_iceflag", reader["prod_iceflag"]);
-                                                            command1.Parameters.AddWithValue("@prod_hajaflag", reader["prod_hajaflag"]);
-                                                            command1.Parameters.AddWithValue("@prod_weightclass", reader["prod_weightclass"]);
-                                                            command1.Parameters.AddWithValue("@co_code2", reader["co_code2"]);
-                                                            command1.Parameters.AddWithValue("@order_mid", reader["order_mid"]);
-                                                            command1.Parameters.AddWithValue("@order_sid", reader["order_sid"]);
-                                                            command1.Parameters.AddWithValue("@prod_age", reader["prod_age"]);
-                                                            command1.Parameters.AddWithValue("@prod_cc_name", reader["prod_cc_name"]);
-                                                            command1.Parameters.AddWithValue("@mm_no", reader["mm_no"]);
-                                                            command1.Parameters.AddWithValue("@pro_label_code", reader["pro_label_code"]);
-                                                            command1.Parameters.AddWithValue("@prod_area", reader["prod_area"]);
-                                                            command1.Parameters.AddWithValue("@prod_warehouse", reader["prod_area"]);
-                                                            command1.Parameters.AddWithValue("@prod_conversion", reader["prod_conversion"]);
-                                                            command1.Parameters.AddWithValue("@prod_conversion_date", reader["prod_conversion_date"]);
-                                                            command1.Parameters.AddWithValue("@prod_landr", reader["prod_landr"]);
-                                                            command1.Parameters.AddWithValue("@prod_expiration_date", reader["prod_expiration_date"]);
-                                                            command1.ExecuteNonQuery();
-                                                        }
-
-                                                        string erpQuery2_2 = @"
-                                                        INSERT INTO mc_productionstock2 SET
-                                                            prod_code = @prod_code,
-                                                            pro_code = @pro_code,
-                                                            pro_barcode = @pro_barcode,
-                                                            prod_totlabel = '0',
-                                                            prod_totdetaillabel = '0',
-                                                            prod_rflag = '0',
-                                                            prod_rdate = '',
-                                                            prod_bdate = '',
-                                                            prod_sdate = '',
-                                                            prod_weight = @prod_weight,
-                                                            co_code = @co_code,
-                                                            mm_no = @mm_no,
-                                                            fa_code = @fa_code,
-                                                            pro_label_code = @pro_label_code,
-                                                            prod_area = @prod_area,
-                                                            prod_warehouse = @prod_warehouse";
-
-                                                        using (MySqlCommand command2 = new MySqlCommand(erpQuery2_2, erpConn2, erpTran2))
-                                                        {
-                                                            command2.Parameters.AddWithValue("@prod_code", reader["prod_id"]);
-                                                            command2.Parameters.AddWithValue("@pro_code", reader["pro_code"]);
-                                                            command2.Parameters.AddWithValue("@pro_barcode", reader["prod_barcode"]);
-                                                            command2.Parameters.AddWithValue("@prod_weight", reader["prod_weight"]);
-                                                            command2.Parameters.AddWithValue("@co_code", reader["co_code"]);
-                                                            command2.Parameters.AddWithValue("@mm_no", reader["mm_no"]);
-                                                            command2.Parameters.AddWithValue("@fa_code", reader["fa_code"]);
-                                                            command2.Parameters.AddWithValue("@pro_label_code", reader["pro_label_code"]);
-                                                            command2.Parameters.AddWithValue("@prod_area", reader["prod_area"]);
-                                                            command2.Parameters.AddWithValue("@prod_warehouse", reader["prod_area"]);
-                                                            command2.ExecuteNonQuery();
-                                                        }
-
-                                                        erpTran2.Commit();
-                                                        erpSuccessB = true;
-                                                    }
-                                                    catch (Exception ex)
-                                                    {
-                                                        try
-                                                        {
-                                                            erpTran2.Rollback();
-                                                        }
-                                                        catch { }
-
-                                                        erpSuccessB = false;
-                                                        string logMessage = $"[{DateTime.Now}] B 서버 등록 재시도 오류 / prod_id={prodId} / {ex}";
-                                                        WriteLog(logFilePath, logMessage);
-                                                    }
-                                                }
-                                            }
-                                        }
-                                        catch (Exception ex)
-                                        {
-                                            erpSuccessB = false;
-                                            string logMessage = $"[{DateTime.Now}] B 서버 연결 오류 / prod_id={prodId} / {ex}";
-                                            WriteLog(logFilePath, logMessage);
-                                        }
-                                    }
-                                    else
-                                    {
-                                        erpSuccessB = true;
-                                    }
-
-                                    if (erpSuccessA || erpSuccessB)
-                                    {
-                                        using (MySqlConnection localUpdateConn = new MySqlConnection(Conn))
-                                        {
-                                            localUpdateConn.Open();
-
-                                            if (transferFgA == "N" && erpSuccessA)
-                                            {
-                                                string updateQueryA1 = @"
-                                                UPDATE mc_production
-                                                   SET server_transfer_fg = 'Y'
-                                                 WHERE prod_id = @prod_id
-                                                   AND server_transfer_fg = 'N'";
-
-                                                using (MySqlCommand updateCommandA1 = new MySqlCommand(updateQueryA1, localUpdateConn))
-                                                {
-                                                    updateCommandA1.Parameters.AddWithValue("@prod_id", prodId);
-                                                    updateCommandA1.ExecuteNonQuery();
-                                                }
-
-                                                string updateQueryA2 = @"
-                                                UPDATE mc_productionstock
-                                                   SET server_transfer_fg = 'Y'
-                                                 WHERE prod_code = @prod_id
-                                                   AND server_transfer_fg = 'N'";
-
-                                                using (MySqlCommand updateCommandA2 = new MySqlCommand(updateQueryA2, localUpdateConn))
-                                                {
-                                                    updateCommandA2.Parameters.AddWithValue("@prod_id", prodId);
-                                                    updateCommandA2.ExecuteNonQuery();
-                                                }
-                                            }
-
-                                            if (transferFgB == "N" && erpSuccessB)
-                                            {
-                                                string updateQueryB1 = @"
-                                                UPDATE mc_production
-                                                   SET server_transfer_fg2 = 'Y'
-                                                 WHERE prod_id = @prod_id
-                                                   AND server_transfer_fg2 = 'N'";
-
-                                                using (MySqlCommand updateCommandB1 = new MySqlCommand(updateQueryB1, localUpdateConn))
-                                                {
-                                                    updateCommandB1.Parameters.AddWithValue("@prod_id", prodId);
-                                                    updateCommandB1.ExecuteNonQuery();
-                                                }
-
-                                                string updateQueryB2 = @"
-                                                UPDATE mc_productionstock
-                                                   SET server_transfer_fg2 = 'Y'
-                                                 WHERE prod_code = @prod_id
-                                                   AND server_transfer_fg2 = 'N'";
-
-                                                using (MySqlCommand updateCommandB2 = new MySqlCommand(updateQueryB2, localUpdateConn))
-                                                {
-                                                    updateCommandB2.Parameters.AddWithValue("@prod_id", prodId);
-                                                    updateCommandB2.ExecuteNonQuery();
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-                                catch (Exception ex)
-                                {
-                                    string logMessage = $"[{DateTime.Now}] 등록 크론 오류 / prod_id={prodId} / {ex}";
-                                    WriteLog(logFilePath, logMessage);
-                                }
-                            }
-                        }
-                    }
-                }
+                var _pushRepo = new NewErpRepository(ConnectionHelper.GetConnectionString("local"), GlobalVariables.com_type);
+                _pushRepo.PushPendingAsync().GetAwaiter().GetResult();
             }
-            catch (Exception ex)
+            catch (Exception _pushEx)
             {
-                string logMessage = $"[{DateTime.Now}] 등록 크론 외부 오류: {ex}";
-                WriteLog(logFilePath, logMessage);
+                WriteLog(logFilePath, $"[{DateTime.Now}] new_erp 재전송 오류 : {_pushEx.Message}");
             }
 
-
-            //삭제 제품 누락 검사
-            try
-            {
-                using (MySqlConnection mysqlConnection = new MySqlConnection(Conn))
-                {
-                    mysqlConnection.Open();
-
-                    string selectQuery = @"
-                    SELECT prod_id, server_transfer_fg, server_transfer_fg2
-                    FROM mc_productiondelete
-                    WHERE write_date >= @prod_date
-                      AND (server_transfer_fg = 'N' OR server_transfer_fg2 = 'N')";
-
-                    using (MySqlCommand selectCommand = new MySqlCommand(selectQuery, mysqlConnection))
-                    {
-                        selectCommand.Parameters.AddWithValue("@prod_date", prod_date + " 00:00:00");
-
-                        using (MySqlDataReader reader = selectCommand.ExecuteReader())
-                        {
-                            while (reader.Read())
-                            {
-                                string prodId = reader["prod_id"].ToString();
-                                string transferFgA = reader["server_transfer_fg"].ToString();
-                                string transferFgB = reader["server_transfer_fg2"].ToString();
-
-                                try
-                                {
-                                    bool erpSuccessA = false;
-                                    bool erpSuccessB = false;
-
-                                    // A 서버 재시도
-                                    if (transferFgA == "N")
-                                    {
-                                        try
-                                        {
-                                            using (MySqlConnection erpConn = new MySqlConnection(ConnectionHelper.GetConnectionString("erp")))
-                                            {
-                                                erpConn.Open();
-
-                                                using (MySqlTransaction erpTran = erpConn.BeginTransaction())
-                                                {
-                                                    try
-                                                    {
-                                                        string erpQuery1 = @"
-                                                        UPDATE mc_production
-                                                           SET prod_delflag = '1'
-                                                         WHERE prod_id = @prod_id";
-
-                                                        using (MySqlCommand command1 = new MySqlCommand(erpQuery1, erpConn, erpTran))
-                                                        {
-                                                            command1.Parameters.AddWithValue("@prod_id", prodId);
-                                                            command1.ExecuteNonQuery();
-                                                        }
-
-                                                        string erpQuery2 = @"
-                                                        UPDATE mc_productionstock
-                                                           SET prod_rflag = '8'
-                                                         WHERE prod_code = @prod_code";
-
-                                                        using (MySqlCommand command2 = new MySqlCommand(erpQuery2, erpConn, erpTran))
-                                                        {
-                                                            command2.Parameters.AddWithValue("@prod_code", prodId);
-                                                            command2.ExecuteNonQuery();
-                                                        }
-
-                                                        erpTran.Commit();
-                                                        erpSuccessA = true;
-                                                    }
-                                                    catch (Exception ex)
-                                                    {
-                                                        try
-                                                        {
-                                                            erpTran.Rollback();
-                                                        }
-                                                        catch { }
-
-                                                        erpSuccessA = false;
-                                                        string logMessage = $"[{DateTime.Now}] A 서버 재시도 오류 / prod_id={prodId} / {ex}";
-                                                        WriteLog(logFilePath, logMessage);
-                                                    }
-                                                }
-                                            }
-                                        }
-                                        catch (Exception ex)
-                                        {
-                                            erpSuccessA = false;
-                                            string logMessage = $"[{DateTime.Now}] A 서버 연결 오류 / prod_id={prodId} / {ex}";
-                                            WriteLog(logFilePath, logMessage);
-                                        }
-                                    }
-                                    else
-                                    {
-                                        erpSuccessA = true;
-                                    }
-
-                                    // B 서버 재시도
-                                    if (transferFgB == "N")
-                                    {
-                                        try
-                                        {
-                                            using (MySqlConnection erpConn2 = new MySqlConnection(ConnectionHelper.GetConnectionString("erp2")))
-                                            {
-                                                erpConn2.Open();
-
-                                                using (MySqlTransaction erpTran2 = erpConn2.BeginTransaction())
-                                                {
-                                                    try
-                                                    {
-                                                        string erpQuery1_2 = @"
-                                                        UPDATE mc_production2
-                                                           SET prod_delflag = '1'
-                                                         WHERE prod_id = @prod_id";
-
-                                                        using (MySqlCommand command1 = new MySqlCommand(erpQuery1_2, erpConn2, erpTran2))
-                                                        {
-                                                            command1.Parameters.AddWithValue("@prod_id", prodId);
-                                                            command1.ExecuteNonQuery();
-                                                        }
-
-                                                        string erpQuery2_2 = @"
-                                                        UPDATE mc_productionstock2
-                                                           SET prod_rflag = '8'
-                                                         WHERE prod_code = @prod_code";
-
-                                                        using (MySqlCommand command2 = new MySqlCommand(erpQuery2_2, erpConn2, erpTran2))
-                                                        {
-                                                            command2.Parameters.AddWithValue("@prod_code", prodId);
-                                                            command2.ExecuteNonQuery();
-                                                        }
-
-                                                        erpTran2.Commit();
-                                                        erpSuccessB = true;
-                                                    }
-                                                    catch (Exception ex)
-                                                    {
-                                                        try
-                                                        {
-                                                            erpTran2.Rollback();
-                                                        }
-                                                        catch { }
-
-                                                        erpSuccessB = false;
-                                                        string logMessage = $"[{DateTime.Now}] B 서버 재시도 오류 / prod_id={prodId} / {ex}";
-                                                        WriteLog(logFilePath, logMessage);
-                                                    }
-                                                }
-                                            }
-                                        }
-                                        catch (Exception ex)
-                                        {
-                                            erpSuccessB = false;
-                                            string logMessage = $"[{DateTime.Now}] B 서버 연결 오류 / prod_id={prodId} / {ex}";
-                                            WriteLog(logFilePath, logMessage);
-                                        }
-                                    }
-                                    else
-                                    {
-                                        erpSuccessB = true;
-                                    }
-
-                                    // 로컬 상태 업데이트
-                                    if (erpSuccessA || erpSuccessB)
-                                    {
-                                        using (MySqlConnection localUpdateConn = new MySqlConnection(Conn))
-                                        {
-                                            localUpdateConn.Open();
-
-                                            if (transferFgA == "N" && erpSuccessA)
-                                            {
-                                                string updateQueryA = @"
-                                                UPDATE mc_productiondelete
-                                                   SET server_transfer_fg = 'Y'
-                                                 WHERE prod_id = @prod_id
-                                                   AND server_transfer_fg = 'N'";
-
-                                                using (MySqlCommand updateCommandA = new MySqlCommand(updateQueryA, localUpdateConn))
-                                                {
-                                                    updateCommandA.Parameters.AddWithValue("@prod_id", prodId);
-                                                    updateCommandA.ExecuteNonQuery();
-                                                }
-                                            }
-
-                                            if (transferFgB == "N" && erpSuccessB)
-                                            {
-                                                string updateQueryB = @"
-                                                UPDATE mc_productiondelete
-                                                   SET server_transfer_fg2 = 'Y'
-                                                 WHERE prod_id = @prod_id
-                                                   AND server_transfer_fg2 = 'N'";
-
-                                                using (MySqlCommand updateCommandB = new MySqlCommand(updateQueryB, localUpdateConn))
-                                                {
-                                                    updateCommandB.Parameters.AddWithValue("@prod_id", prodId);
-                                                    updateCommandB.ExecuteNonQuery();
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-                                catch (Exception ex)
-                                {
-                                    string logMessage = $"[{DateTime.Now}] 크론 삭제 오류 / prod_id={prodId} / {ex}";
-                                    WriteLog(logFilePath, logMessage);
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-            catch (Exception ex)
-            {
-                string logMessage = $"[{DateTime.Now}] 크론 삭제오류2: {ex}";
-                WriteLog(logFilePath, logMessage);
-            }
             /*
             if (weight_type == "1")
             {
@@ -5031,11 +3188,12 @@ namespace label_program
                 }
                 dbcon = ConnectionHelper.GetConnectionString("erp");
 
-                using (MySqlConnection sqlServerConnection = new MySqlConnection(ConnectionHelper.GetConnectionString("erp")))
+                using (MySqlConnection sqlServerConnection = new MySqlConnection(ConnectionHelper.GetConnectionString("local")))
                 {
                     sqlServerConnection.Open();
 
-                    string query = $"SELECT prod_barcode from mc_production where prod_id = '{prod_id}' ";
+                    // new_erp: prod_id = 바코드. production_stock 에서 바코드 확인(재출력 대상).
+                    string query = $"SELECT barcode as prod_barcode from production_stock where barcode = '{prod_id}' and delete_flag=0 limit 1 ";
 
                     MySqlCommand command = new MySqlCommand(query, sqlServerConnection);
                     try
@@ -5188,15 +3346,18 @@ namespace label_program
 
             try
             {
-                using (MySqlConnection conn2 = new MySqlConnection(ConnectionHelper.GetConnectionString("erp")))
+                using (MySqlConnection conn2 = new MySqlConnection(ConnectionHelper.GetConnectionString("local")))
                 {
                     conn2.Open();
 
                     DataSet ds = new DataSet();
-                    string sql = $"select a.prod_id, a.pro_code, b.pro_name, c.co_name, a.prod_weight, a.prod_inum, a.prod_dnum, a.prod_conversion, a.prod_hajaflag from mc_production AS a ";
-                    sql += $" INNER JOIN mc_product AS b ON a.pro_code = b.pro_code ";
-                    sql += $" INNER JOIN ba_company AS c ON a.co_code = c.co_code ";
-                    sql += $" WHERE a.prod_delflag = '0' and a.prod_date = '{serch_date}' and a.prod_barcode like '%{serch_barcode}%' ";
+                    // new_erp: 생산이력 — production_stock 스냅샷(레거시 컬럼명으로 alias 해 아래 채움 loop 재사용).
+                    //   co_name(거래처명)은 미보유라 counterparty_legacy_code(농가 거래처코드)로 표시.
+                    string _co = ErpApiClient.ResolveCompanyId(GlobalVariables.com_type);
+                    string sql = $"select barcode as prod_id, product_code as pro_code, product_name as pro_name, ";
+                    sql += $" counterparty_legacy_code as co_name, weight as prod_weight, trace_number as prod_inum, ";
+                    sql += $" carcass_no as prod_dnum, b_grade_flag as prod_hajaflag from production_stock ";
+                    sql += $" WHERE company_id = '{_co}' and delete_flag = 0 and produced_date = '{NewErpRepository.ToIsoDate(serch_date)}' and barcode like '%{serch_barcode}%' ";
 
                     MySqlDataAdapter adpt = new MySqlDataAdapter(sql, conn2);
 

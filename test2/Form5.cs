@@ -39,12 +39,14 @@ namespace Label_program
                 conn2.Open();
 
                 DataSet ds = new DataSet();
-                string sql = $"select a.prod_id, a.pro_code, b.pro_name, c.co_name, a.prod_weight, a.prod_inum, a.prod_barcode, a.prod_hajaflag, b.cu_code from mc_production AS a ";
-                sql += $" INNER JOIN mc_product AS b ON a.pro_code = b.pro_code ";
-                sql += $" INNER JOIN ba_company AS c ON a.co_code = c.co_code ";
-                sql += $" WHERE a.prod_delflag = '0' and a.prod_inum = '{prod_inum}' ";
-                sql += $" and a.prod_date = '{om_date}'";
-                sql += $" order by a.prod_id desc";
+                // new_erp: 생산내역 — production_stock 스냅샷(레거시 컬럼명으로 alias). co_name은 counterparty_legacy_code(농가 거래처코드)로 표시.
+                string _co = ErpApiClient.ResolveCompanyId(GlobalVariables.com_type);
+                string sql = $"select barcode as prod_id, product_code as pro_code, product_name as pro_name, ";
+                sql += $" counterparty_legacy_code as co_name, weight as prod_weight, trace_number as prod_inum, ";
+                sql += $" barcode as prod_barcode, b_grade_flag as prod_hajaflag, '01' as cu_code from production_stock ";
+                sql += $" WHERE company_id = '{_co}' and delete_flag = 0 and trace_number = '{prod_inum}' ";
+                sql += $" and produced_date = '{NewErpRepository.ToIsoDate(om_date)}'";
+                sql += $" order by id desc";
 
                 MySqlDataAdapter adpt = new MySqlDataAdapter(sql, conn2);
 

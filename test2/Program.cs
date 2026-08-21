@@ -100,6 +100,21 @@ namespace label_program
                 return;
             }
 
+            // 새 ERP API 설정 주입(database_set.xml /HanwooProduction/ErpApi @BaseUrl @ApiKey). 노드 없으면 기본값 유지.
+            try
+            {
+                var _cfgDoc = new XmlDocument();
+                var _cfgPath = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "database_set.xml");
+                if (File.Exists(_cfgPath))
+                {
+                    _cfgDoc.Load(_cfgPath);
+                    var _urlNode = _cfgDoc.SelectSingleNode("/HanwooProduction/ErpApi/@BaseUrl");
+                    var _keyNode = _cfgDoc.SelectSingleNode("/HanwooProduction/ErpApi/@ApiKey");
+                    ErpApiClient.SetConfig(_urlNode?.Value, _keyNode?.Value);
+                }
+            }
+            catch { /* ErpApi 노드 없으면 기본값 사용 */ }
+
             try
             {
                 using (Ping ping = new Ping())
@@ -108,8 +123,11 @@ namespace label_program
 
                     if (reply.Status == IPStatus.Success)
                     {
-                        database.CopyData(ConnectionHelper.GetConnectionString("local"),
-                                            ConnectionHelper.GetConnectionString("erp"));
+                        // 새 ERP 동기화(레거시 database.CopyData 대체) — 마스터/제품/작업지시 → new_erp(로컬).
+                        NewErpRepository.RunFullSync(
+                            ConnectionHelper.GetConnectionString("local"),
+                            GlobalVariables.com_type,
+                            DateTime.Now.ToString("yyyy-MM-dd"));
                     }
 
                 }
@@ -144,6 +162,7 @@ namespace label_program
     {
         public string CustomProperty1 { get; set; }
         public string CustomProperty2 { get; set; }
+        public string CustomProperty3 { get; set; } // 작업지시(도체)의 지점 branch_id — 기본생산/예약 회색 판정용
         // 필요한 다른 속성 추가
     }
 
@@ -183,7 +202,12 @@ namespace label_program
 
             // XML 파일에서 접속 정보를 읽어옴
             XmlDocument doc = new XmlDocument();
-            doc.Load("database_set.xml");
+            string xmlPath = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "database_set.xml");
+            if (!File.Exists(xmlPath))
+            {
+                throw new Exception($"설정 파일을 찾을 수 없습니다: {xmlPath}");
+            }
+            doc.Load(xmlPath);
 
             // 서버 주소 가져오기
             XmlNode serverNode = doc.SelectSingleNode("/HanwooProduction/RemoteDatabase/@Server");
@@ -278,7 +302,12 @@ namespace label_program
             {
                 // XML 파일에서 local DB 접속정보 읽기
                 XmlDocument doc = new XmlDocument();
-                doc.Load("database_set.xml");
+                string xmlPath = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "database_set.xml");
+                if (!File.Exists(xmlPath))
+                {
+                    throw new Exception($"설정 파일을 찾을 수 없습니다: {xmlPath}");
+                }
+                doc.Load(xmlPath);
 
                 XmlNode localServerNode = doc.SelectSingleNode("/HanwooProduction/LocalDatabase/@Server");
                 XmlNode localDbNameNode = doc.SelectSingleNode("/HanwooProduction/LocalDatabase/@DBName");
@@ -338,6 +367,8 @@ namespace label_program
     {
         public static string user_name;
         public static string com_type;
+        // Form1 이 현재 선택한 생산일(yyyyMMdd). Form3 '자료수신' 등 다른 화면이 클릭 시점의 최신 날짜를 참조한다.
+        public static string prod_date;
     }
 
 }
