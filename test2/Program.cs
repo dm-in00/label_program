@@ -144,11 +144,16 @@ namespace label_program
                 if (_online)
                 {
                     // 새 ERP 동기화(레거시 database.CopyData 대체) — 마스터/제품/작업지시 → new_erp(로컬).
+                    //   ★ 반드시 백그라운드 스레드(Task.Run)에서 실행. loadingForm.Show() 로 메인 스레드에
+                    //     SynchronizationContext 가 설치된 상태에서 async 를 .GetResult() 로 직접 대기하면
+                    //     내부 await continuation 이 UI 스레드로 못 돌아와 데드락(로딩 영구 멈춤)이 난다.
                     StartupLog("RunFullSync 시작");
-                    NewErpRepository.RunFullSync(
-                        ConnectionHelper.GetConnectionString("local"),
-                        GlobalVariables.com_type,
-                        DateTime.Now.ToString("yyyy-MM-dd"));
+                    System.Threading.Tasks.Task.Run(() =>
+                        NewErpRepository.RunFullSync(
+                            ConnectionHelper.GetConnectionString("local"),
+                            GlobalVariables.com_type,
+                            DateTime.Now.ToString("yyyy-MM-dd"))
+                    ).GetAwaiter().GetResult();
                     StartupLog("RunFullSync 완료");
                 }
                 else
