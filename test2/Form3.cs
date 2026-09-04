@@ -100,12 +100,13 @@ namespace label_program
 
                     // new_erp: 작업지시 개수(work_method 별). 레거시 om_method/os_conversion 을 work_method 로 합성해 버튼 로직 재사용.
                     string _co = ErpApiClient.ResolveCompanyId(GlobalVariables.com_type);
-                    string sql = $"SELECT CASE work_method WHEN '임가공' THEN '2' ELSE '1' END AS om_method, ";
-                    sql += $"CASE work_method WHEN '자체생산' THEN '1' WHEN '냉동변환' THEN '2' WHEN '제품변환' THEN '3' ELSE '' END AS os_conversion, ";
+                    // company_id 는 production_order 가 아니라 production_order_detail 에 있으므로 조인해서 필터.
+                    string sql = $"SELECT CASE o.work_method WHEN '임가공' THEN '2' ELSE '1' END AS om_method, ";
+                    sql += $"CASE o.work_method WHEN '자체생산' THEN '1' WHEN '냉동변환' THEN '2' WHEN '제품변환' THEN '3' ELSE '' END AS os_conversion, ";
                     sql += $"COUNT(*) AS cnt ";
-                    sql += $"FROM production_order ";
-                    sql += $"WHERE company_id = '{_co}' AND production_date = '{NewErpRepository.ToIsoDate(om_date)}' ";
-                    sql += $"GROUP BY work_method";
+                    sql += $"FROM production_order o JOIN production_order_detail d ON d.id = o.id ";
+                    sql += $"WHERE d.company_id = '{_co}' AND o.production_date = '{NewErpRepository.ToIsoDate(om_date)}' ";
+                    sql += $"GROUP BY o.work_method";
 
                     // SQL 연결 및 명령 설정
                     using (MySqlConnection connect = new MySqlConnection(Conn))
@@ -171,7 +172,7 @@ namespace label_program
                     sql += $" '' AS md_code, d.grade AS pc_code, "; // pc_code=등급 → 제품버튼 필터(부위는 화면 버튼으로 선택)
                     sql += $" o.branch_id AS branch_id "; // 도체 지점 → 기본생산/예약 회색 판정용
                     sql += $" FROM production_order o JOIN production_order_detail d ON d.id = o.id ";
-                    sql += $" WHERE o.company_id = '{_coId}' AND o.production_date = '{NewErpRepository.ToIsoDate(om_date)}' ";
+                    sql += $" WHERE d.company_id = '{_coId}' AND o.production_date = '{NewErpRepository.ToIsoDate(om_date)}' ";
 
                     if (om_type == "all")
                     {
