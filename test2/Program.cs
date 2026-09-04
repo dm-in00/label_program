@@ -37,6 +37,18 @@ namespace label_program
             Application.EnableVisualStyles();
             Application.SetCompatibleTextRenderingDefault(false);
 
+            // 시작 단계 로그 — 로딩이 멈추는 지점을 log.txt(실행폴더)에서 확인할 수 있게 한다.
+            void StartupLog(string msg)
+            {
+                try
+                {
+                    string _lp = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "log.txt");
+                    File.AppendAllText(_lp, $"[{DateTime.Now:yyyy-MM-dd HH:mm:ss}] {msg}\r\n");
+                }
+                catch { }
+            }
+            StartupLog("=== 프로그램 시작 ===");
+
             // 로딩 화면을 생성하고 표시
             LoadingForm loadingForm = new LoadingForm();
             loadingForm.StartPosition = FormStartPosition.CenterScreen;
@@ -117,26 +129,40 @@ namespace label_program
 
             try
             {
-                using (Ping ping = new Ping())
+                bool _online = false;
+                try
                 {
-                    PingReply reply = ping.Send("8.8.8.8");
-
-                    if (reply.Status == IPStatus.Success)
+                    using (Ping ping = new Ping())
                     {
-                        // 새 ERP 동기화(레거시 database.CopyData 대체) — 마스터/제품/작업지시 → new_erp(로컬).
-                        NewErpRepository.RunFullSync(
-                            ConnectionHelper.GetConnectionString("local"),
-                            GlobalVariables.com_type,
-                            DateTime.Now.ToString("yyyy-MM-dd"));
+                        PingReply reply = ping.Send("8.8.8.8", 3000);
+                        _online = reply != null && reply.Status == IPStatus.Success;
+                        StartupLog($"ping 8.8.8.8: {(reply == null ? "null" : reply.Status.ToString())}");
                     }
+                }
+                catch (Exception pex) { StartupLog($"ping 실패(오프라인 간주): {pex.Message}"); }
 
+                if (_online)
+                {
+                    // 새 ERP 동기화(레거시 database.CopyData 대체) — 마스터/제품/작업지시 → new_erp(로컬).
+                    StartupLog("RunFullSync 시작");
+                    NewErpRepository.RunFullSync(
+                        ConnectionHelper.GetConnectionString("local"),
+                        GlobalVariables.com_type,
+                        DateTime.Now.ToString("yyyy-MM-dd"));
+                    StartupLog("RunFullSync 완료");
+                }
+                else
+                {
+                    StartupLog("오프라인 — 동기화 건너뜀");
                 }
             }
-            catch (PingException)
+            catch (Exception ex)
             {
-
+                // 동기화가 실패해도 앱은 계속 뜬다(로딩 정지 방지). 원인은 log.txt 로 남긴다.
+                StartupLog($"시작 동기화 오류(무시하고 진행): {ex.Message}");
             }
 
+            StartupLog("로딩 종료 → 메인폼 실행");
             loadingForm.Invoke((MethodInvoker)(() => loadingForm.Close()));
 
 

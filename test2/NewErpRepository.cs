@@ -65,10 +65,24 @@ namespace label_program
             var repo = new NewErpRepository(localConn, comType);
             repo.SyncMastersAsync().GetAwaiter().GetResult();
             repo.SyncProductsAsync().GetAwaiter().GetResult();
-            repo.SyncBasicPartsAsync().GetAwaiter().GetResult();
             repo.SyncReportNumbersAsync().GetAwaiter().GetResult();
             repo.SyncEcoCertificationsAsync().GetAwaiter().GetResult();
             repo.SyncWorkOrdersAsync(productionDate).GetAwaiter().GetResult();
+            // 기본생산 스펙은 부가기능(부위 버튼 회색). 실패(엔드포인트 미배포 404 등)해도 위 필수 동기화·앱 실행을
+            //   막지 않도록 맨 뒤 + 개별 격리. 원인은 log.txt 로 남긴다.
+            try { repo.SyncBasicPartsAsync().GetAwaiter().GetResult(); }
+            catch (Exception ex) { RepoLog($"SyncBasicParts 실패(무시): {ex.Message}"); }
+        }
+
+        /// <summary>부가 동기화 실패 등을 실행폴더 log.txt 에 남긴다(원인 파악용).</summary>
+        private static void RepoLog(string msg)
+        {
+            try
+            {
+                string p = System.IO.Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "log.txt");
+                System.IO.File.AppendAllText(p, $"[{DateTime.Now:yyyy-MM-dd HH:mm:ss}] {msg}\r\n");
+            }
+            catch { }
         }
 
         /// <summary>날짜 변경 시 중량수정 동기화 — 선택 생산일의 중량 보정건을 새 ERP에서 받아 로컬 반영.</summary>
@@ -324,13 +338,28 @@ namespace label_program
             var co = ErpApiClient.ResolveCompanyId(_comType);
             using (var db = Open())
             {
-                using (var del = new MySqlCommand("DELETE FROM product_basic_list WHERE company_id=@co", db))
-                { del.Parameters.AddWithValue("@co", co); del.ExecuteNonQuery(); }
-                foreach (var b in list)
-                    Exec(db, @"INSERT INTO product_basic_list (company_id, branch_id, grade, part_code, storage_type)
-                        VALUES (@co,@br,@gr,@pc,@st)",
-                        p => { p("@co", co); p("@br", (object)b.BranchId ?? DBNull.Value);
-                               p("@gr", b.Grade); p("@pc", b.PartCode); p("@st", b.StorageType); });
+                // 로컬 미러 테이블이 없을 수 있음(스키마 미적용 PC) — 없으면 생성해 크래시/로딩정지 방지.
+                using (var ct = new MySqlCommand(
+                    @"CREATE TABLE IF NOT EXISTS product_basic_list (
+                        id BIGINT NOT NULL AUTO_INCREMENT, company_id VARCHAR(36) NOT NULL,
+                        branch_id INT NULL, grade VARCHAR(20) NOT NULL, part_code VARCHAR(3) NOT NULL,
+                        storage_type VARCHAR(20) NOT NULL, PRIMARY KEY (id),
+                        KEY idx_basic_list_lookup (company_id, grade, branch_id, part_code)
+                      ) ENGINE=InnoDB", db))
+                { ct.ExecuteNonQuery(); }
+
+                // 삭제+삽입을 한 트랜잭션으로 — 수천 건도 커밋 1회라 빠르다(건별 autocommit 방지).
+                using (var tx = db.BeginTransaction())
+                {
+                    using (var del = new MySqlCommand("DELETE FROM product_basic_list WHERE company_id=@co", db, tx))
+                    { del.Parameters.AddWithValue("@co", co); del.ExecuteNonQuery(); }
+                    foreach (var b in list)
+                        Exec(db, @"INSERT INTO product_basic_list (company_id, branch_id, grade, part_code, storage_type)
+                            VALUES (@co,@br,@gr,@pc,@st)",
+                            p => { p("@co", co); p("@br", (object)b.BranchId ?? DBNull.Value);
+                                   p("@gr", b.Grade); p("@pc", b.PartCode); p("@st", b.StorageType); }, tx);
+                    tx.Commit();
+                }
             }
             return list.Count;
         }
@@ -346,14 +375,28 @@ namespace label_program
             var co = ErpApiClient.ResolveCompanyId(_comType);
             using (var db = Open())
             {
-                using (var del = new MySqlCommand(
-                    "DELETE FROM production_reservation WHERE company_id=@co AND production_date=@pd", db))
-                { del.Parameters.AddWithValue("@co", co); del.Parameters.AddWithValue("@pd", iso); del.ExecuteNonQuery(); }
-                foreach (var r in list)
-                    Exec(db, @"INSERT INTO production_reservation (company_id, branch_id, production_date, grade, part_code, storage_type)
-                        VALUES (@co,@br,@pd,@gr,@pc,@st)",
-                        p => { p("@co", co); p("@br", (object)r.BranchId ?? DBNull.Value); p("@pd", iso);
-                               p("@gr", r.Grade); p("@pc", r.PartCode); p("@st", r.StorageType); });
+                // 로컬 미러 테이블이 없을 수 있음(스키마 미적용 PC) — 없으면 생성.
+                using (var ct = new MySqlCommand(
+                    @"CREATE TABLE IF NOT EXISTS production_reservation (
+                        id BIGINT NOT NULL AUTO_INCREMENT, company_id VARCHAR(36) NOT NULL,
+                        branch_id INT NULL, production_date DATE NOT NULL, grade VARCHAR(20) NOT NULL,
+                        part_code VARCHAR(3) NOT NULL, storage_type VARCHAR(20) NOT NULL, PRIMARY KEY (id),
+                        KEY idx_reservation_lookup (company_id, production_date, grade, branch_id, part_code)
+                      ) ENGINE=InnoDB", db))
+                { ct.ExecuteNonQuery(); }
+
+                using (var tx = db.BeginTransaction())
+                {
+                    using (var del = new MySqlCommand(
+                        "DELETE FROM production_reservation WHERE company_id=@co AND production_date=@pd", db, tx))
+                    { del.Parameters.AddWithValue("@co", co); del.Parameters.AddWithValue("@pd", iso); del.ExecuteNonQuery(); }
+                    foreach (var r in list)
+                        Exec(db, @"INSERT INTO production_reservation (company_id, branch_id, production_date, grade, part_code, storage_type)
+                            VALUES (@co,@br,@pd,@gr,@pc,@st)",
+                            p => { p("@co", co); p("@br", (object)r.BranchId ?? DBNull.Value); p("@pd", iso);
+                                   p("@gr", r.Grade); p("@pc", r.PartCode); p("@st", r.StorageType); }, tx);
+                    tx.Commit();
+                }
             }
             return list.Count;
         }
