@@ -13,9 +13,9 @@
 -- 인쇄용 마스터(새 ERP 에 없음: mc_label/label_setting/packing/custody/… )는 이 DB 에 레거시 그대로 유지.
 -- =====================================================================
 
-CREATE DATABASE IF NOT EXISTS new_erp
-  DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;
-USE new_erp;
+-- 주의: 별도 DB(USE new_erp) 로 만들지 않는다. 라벨 PC 의 로컬 접속 DB(database_set.xml LocalDatabase,
+--   예: hanwoo — 인쇄/레거시 마스터가 이미 있음)에 그대로 생성해 한 DB 로 합친다.
+--   앱 시작 시 NewErpRepository.EnsureLocalSchema 가 이 파일을 로컬 DB 에 실행해 없으면 자동 생성한다.
 
 -- ---------------------------------------------------------------------
 -- 지점 / 작업장 / 도축장 (마스터, ERP 에서 동기화)

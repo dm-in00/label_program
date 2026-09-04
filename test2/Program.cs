@@ -127,6 +127,11 @@ namespace label_program
             }
             catch { /* ErpApi 노드 없으면 기본값 사용 */ }
 
+            // 로컬 미러 테이블 보장(없으면 생성) — 네트워크와 무관, 동기화 전에 실행해 '테이블 없음' 오류 방지.
+            StartupLog("로컬 스키마 보장 시작");
+            NewErpRepository.EnsureLocalSchema(ConnectionHelper.GetConnectionString("local"));
+            StartupLog("로컬 스키마 보장 완료");
+
             try
             {
                 bool _online = false;

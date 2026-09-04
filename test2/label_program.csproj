@@ -303,6 +303,13 @@
   <ItemGroup>
     <Content Include="일품한우_심볼로고 조합-06 %281%29.ico" />
   </ItemGroup>
+  <ItemGroup>
+    <!-- 로컬 미러 스키마 — 실행폴더로 복사해 시작 시 EnsureLocalSchema 가 없으면 자동 생성. -->
+    <Content Include="..\new_erp_schema.sql">
+      <Link>new_erp_schema.sql</Link>
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+    </Content>
+  </ItemGroup>
   <Import Project="$(MSBuildToolsPath)\Microsoft.CSharp.targets" />
   <Target Name="EnsureNuGetPackageBuildImports" BeforeTargets="PrepareForBuild">
     <PropertyGroup>

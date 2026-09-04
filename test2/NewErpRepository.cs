@@ -85,6 +85,31 @@ namespace label_program
             catch { }
         }
 
+        /// <summary>
+        /// 로컬 미러 스키마 보장 — 실행폴더의 new_erp_schema.sql(CREATE TABLE IF NOT EXISTS)을 로컬 DB에 적용한다.
+        /// 테이블이 없으면 만들어 스키마 미적용 PC 에서도 동작하게 한다. 접속 DB(hanwoo 등)에 생성하도록
+        /// CREATE DATABASE/USE 구문은 제거하고 실행한다. 파일이 없거나 실패해도 예외를 던지지 않는다(로그만).
+        /// </summary>
+        public static void EnsureLocalSchema(string localConn)
+        {
+            try
+            {
+                string path = System.IO.Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "new_erp_schema.sql");
+                if (!System.IO.File.Exists(path)) { RepoLog("new_erp_schema.sql 없음 — 로컬 스키마 보장 건너뜀"); return; }
+                string sql = System.IO.File.ReadAllText(path);
+                // 별도 DB 로 새지 않도록 CREATE DATABASE / USE 제거 → 접속한 로컬 DB 에 생성.
+                sql = System.Text.RegularExpressions.Regex.Replace(sql, "(?is)CREATE DATABASE IF NOT EXISTS[^;]*;", "");
+                sql = System.Text.RegularExpressions.Regex.Replace(sql, "(?im)^\\s*USE\\s+[^;]*;\\s*$", "");
+                using (var db = new MySqlConnection(localConn))
+                {
+                    db.Open();
+                    using (var cmd = new MySqlCommand(sql, db)) { cmd.ExecuteNonQuery(); }
+                }
+                RepoLog("로컬 미러 스키마 보장 완료");
+            }
+            catch (Exception ex) { RepoLog($"로컬 스키마 보장 실패(무시): {ex.Message}"); }
+        }
+
         /// <summary>날짜 변경 시 중량수정 동기화 — 선택 생산일의 중량 보정건을 새 ERP에서 받아 로컬 반영.</summary>
         public static int RunWeightEditSync(string localConn, string comType, string producedDate)
         {
