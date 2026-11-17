@@ -1069,25 +1069,29 @@ namespace label_program
                         //   등급(작업지시 = textBox2.Tag)+냉장/냉동(버튼 종류)으로만 필터. 등급은 grade_label/grade_code 관용 매칭.
                         string _co = ErpApiClient.ResolveCompanyId(GlobalVariables.com_type);
                         string _grade = textBox2.Tag == null ? "" : textBox2.Tag.ToString();
-                        sql = $"SELECT product_type_code AS pro_code, name AS pro_name, part_code AS part_code, ";
-                        sql += $" COALESCE(NULLIF(primary_label_product_name,''), name) AS pro_labelname01, ";
-                        sql += $" CASE WHEN storage_type='frozen' THEN '02' ELSE '01' END AS cu_code, sort_order ";
-                        sql += $" FROM product_type WHERE company_id='{_co}' AND is_active=1 ";
+                        sql = "SELECT product_type_code AS pro_code, name AS pro_name, part_code AS part_code, " +
+                            " COALESCE(NULLIF(primary_label_product_name,''), name) AS pro_labelname01, " +
+                            " CASE WHEN storage_type='frozen' THEN '02' ELSE '01' END AS cu_code, sort_order " +
+                            " FROM product_type WHERE company_id=@co AND is_active=1 ";
 
+                        bool gradeUsed = false;
                         if (textBox2.Text == "재공품" || textBox2.Text == "가공품")
                         {
                             // 재공품/가공품 — 등급 무관, 전 부위 표시(작업자가 버튼 클릭으로 부위 선택)
                         }
                         else
                         {
-                            if (_grade != "") sql += $" AND (grade_label='{_grade}' OR grade_code='{_grade}') "; // 등급(작업지시)
-                            if (type == "1") sql += $" AND storage_type='chilled' ";      // 냉장 부분육
-                            else if (type == "2") sql += $" AND storage_type='frozen' ";  // 냉동 부분육
+                            if (_grade != "") { sql += " AND (grade_label=@grade OR grade_code=@grade) "; gradeUsed = true; } // 등급(작업지시)
+                            if (type == "1") sql += " AND storage_type='chilled' ";      // 냉장 부분육
+                            else if (type == "2") sql += " AND storage_type='frozen' ";  // 냉동 부분육
                             // type "3"(제품)·"4"(특수): 냉장/냉동 구분 없이 등급만
                         }
-                        sql += $" ORDER BY sort_order ASC, product_type_code ASC ";
+                        sql += " ORDER BY sort_order ASC, product_type_code ASC ";
 
-                        MySqlDataAdapter adpt = new MySqlDataAdapter(sql, conn);
+                        MySqlCommand prodCmd = new MySqlCommand(sql, conn);
+                        prodCmd.Parameters.AddWithValue("@co", _co);
+                        if (gradeUsed) prodCmd.Parameters.AddWithValue("@grade", _grade);
+                        MySqlDataAdapter adpt = new MySqlDataAdapter(prodCmd);
                         adpt.Fill(ds, "product_type");
 
                         // 기본생산 스펙 로드 — 이 지점(prod_area)×등급에 '생산할 부위'+보관형태. 스펙에 없거나
@@ -1743,7 +1747,8 @@ namespace label_program
         {
             int scrollAmount = 5;
 
-            if (listView1.Columns.Count > 0)
+            // 빈 목록이면 TopItem 이 null → NRE. 항목이 있을 때만 스크롤.
+            if (listView1.Items.Count > 0 && listView1.TopItem != null)
             {
                 // 현재 스크롤 위치에서 일정 수치만큼 내리기
                 int newTopIndex = Math.Max(0, listView1.TopItem.Index - scrollAmount);
@@ -1756,7 +1761,8 @@ namespace label_program
 
             int scrollAmount = 5;
 
-            if (listView1.Columns.Count > 0)
+            // 빈 목록이면 TopItem 이 null → NRE. 항목이 있을 때만 스크롤.
+            if (listView1.Items.Count > 0 && listView1.TopItem != null)
             {
                 // 현재 스크롤 위치에서 일정 수치만큼 내리기
                 listView1.TopItem = listView1.Items[Math.Min(listView1.Items.Count - 1, listView1.TopItem.Index + scrollAmount)];
@@ -1800,9 +1806,10 @@ namespace label_program
             {
                 sqlServerConnection.Open();
 
-                string query = $"SELECT da_date from ba_dailyend where da_date = '{da_date}' and da_cate = '04' ";
+                string query = "SELECT da_date from ba_dailyend where da_date = @da and da_cate = '04' ";
 
                 MySqlCommand command = new MySqlCommand(query, sqlServerConnection);
+                command.Parameters.AddWithValue("@da", da_date);
 
                 using (MySqlDataReader reader = command.ExecuteReader())
                 {
@@ -1997,7 +2004,7 @@ namespace label_program
             }
         }
 
-        private void button22_Click(object sender, EventArgs e) //삭제 버튼
+        private async void button22_Click(object sender, EventArgs e) //삭제 버튼
         {
             if (end_check == "end")
             {
@@ -2050,7 +2057,8 @@ namespace label_program
             try
             {
                 var _repo = new NewErpRepository(ConnectionHelper.GetConnectionString("local"), GlobalVariables.com_type);
-                _repo.DeleteLabelAsync(prod_id, null, write_name).GetAwaiter().GetResult();
+                // ★ Task.Run(백그라운드) — UI 스레드에서 직접 .GetResult() 하면 데드락(영구 멈춤).
+                await Task.Run(() => _repo.DeleteLabelAsync(prod_id, null, write_name));
             }
             catch (Exception _ex)
             {
@@ -2221,6 +2229,13 @@ namespace label_program
 
                 // 로그를 파일에 쓰기
                 WriteLog(logFilePath, logMessage);
+
+                // 기초정보(단가/소비기한)를 못 읽으면 이후 원가계산(Convert.ToDouble)·만료일 계산이 깨진다.
+                //   잘못된 값으로 발급/인쇄하지 말고 사용자에게 알리고 중단한다.
+                alert_box alert_box = new alert_box("제품 기초정보 조회 중 오류가 발생했습니다. 다시 시도해 주세요.");
+                alert_box.StartPosition = FormStartPosition.CenterScreen;
+                alert_box.ShowDialog();
+                return;
             }
 
             DateTime newperiod = period.AddDays(pe_day-1);
@@ -2240,9 +2255,10 @@ namespace label_program
                         sqlServerConnection.Open();
 
                         // new_erp: prod_id(subitem[1]) 는 바코드. 존재확인 겸 barcode 획득.
-                        string query = $"SELECT barcode from production_stock where barcode = '{prod_id}' and delete_flag=0 limit 1 ";
+                        string query = "SELECT barcode from production_stock where barcode = @bc and delete_flag=0 limit 1 ";
 
                         MySqlCommand command = new MySqlCommand(query, sqlServerConnection);
+                        command.Parameters.AddWithValue("@bc", prod_id);
 
                         using (MySqlDataReader reader = command.ExecuteReader())
                         {
@@ -2255,7 +2271,8 @@ namespace label_program
                                 try
                                 {
                                     var _repo = new NewErpRepository(ConnectionHelper.GetConnectionString("local"), GlobalVariables.com_type);
-                                    _repo.ConvertFrozenAsync(barcode).GetAwaiter().GetResult();
+                                    // ★ Task.Run(백그라운드) — UI 스레드에서 직접 .GetResult() 하면 데드락(영구 멈춤).
+                                    await Task.Run(() => _repo.ConvertFrozenAsync(barcode));
                                 }
                                 catch (Exception _ex) { Console.WriteLine("new_erp 냉동전환 실패: " + _ex); }
 
@@ -2347,6 +2364,15 @@ namespace label_program
             }
             else //일반 제품생산
             {
+                // 소비기한(유통기한) 일수가 없으면 만료일이 '생산일-1일'로 잘못 계산되어 식품 라벨에 틀린 소비기한이 찍힌다.
+                //   기초설정에서 유통기한을 등록하도록 발급을 차단한다(냉동변환은 서버가 재계산하므로 이 분기 밖).
+                if (pe_day <= 0)
+                {
+                    alert_box peAlert = new alert_box("이 제품은 소비기한(유통기한) 일수가 설정되지 않았습니다.\n기초설정에서 유통기한을 등록한 뒤 발행해 주세요.");
+                    peAlert.StartPosition = FormStartPosition.CenterScreen;
+                    peAlert.ShowDialog();
+                    return;
+                }
                 try
                 {
                     if (int.TryParse(prod_qty, out int prodQtyInt) && int.TryParse(prop_qty, out int propQtyInt))
@@ -2410,9 +2436,11 @@ namespace label_program
                     {
                         sqlServerConnection.Open();
 
-                        string query = $"SELECT count(*) as cnt from production_stock where produced_date = '{NewErpRepository.ToIsoDate(om_date2)}' AND product_code = '{pro_code}' AND delete_flag = 0";
+                        string query = "SELECT count(*) as cnt from production_stock where produced_date = @pd AND product_code = @pc AND delete_flag = 0";
 
                         MySqlCommand command = new MySqlCommand(query, sqlServerConnection);
+                        command.Parameters.AddWithValue("@pd", NewErpRepository.ToIsoDate(om_date2));
+                        command.Parameters.AddWithValue("@pc", pro_code);
 
                         object pro_cnt = command.ExecuteScalar();
                         long incrementedNum = long.Parse(pro_cnt.ToString()) + 1;
@@ -2444,7 +2472,8 @@ namespace label_program
                     string prod_weight2 = weight_result.ToString("D4") + "0";
 
                     // prod_punitcost와 prod_weight를 곱해서 prod_pcost를 계산합니다.
-                    double prod_punitcost_num = Convert.ToDouble(prod_punitcost);
+                    // 제품마스터 단가가 비어있을(DBNull→"") 수 있어 Convert.ToDouble 는 FormatException 을 던진다 → TryParse 로 안전화(없으면 0).
+                    double.TryParse(prod_punitcost, out double prod_punitcost_num);
                     double prod_weight_num = Convert.ToDouble(prod_weight);
                     double prod_pcost_num = prod_punitcost_num * prod_weight_num;
 
@@ -2499,7 +2528,10 @@ namespace label_program
                         {
                             var _repo = new NewErpRepository(ConnectionHelper.GetConnectionString("local"), GlobalVariables.com_type);
                             int _rid, _pid, _agem; _repo.ResolveWorkOrderByTrace(prod_inum, out _rid, out _pid, out _agem);
-                            _repo.IssueLabelAsync(new IssueRequest
+                            // ★ Task.Run(백그라운드) — UI 스레드에서 직접 .GetResult() 하면 데드락(영구 멈춤).
+                            //   컨트롤(checkBox1) 값은 백그라운드에서 접근 불가(cross-thread) → UI 스레드에서 미리 캡처.
+                            bool _bGradeFlag = checkBox1.Checked;
+                            await Task.Run(() => _repo.IssueLabelAsync(new IssueRequest
                             {
                                 ComType = GlobalVariables.com_type,
                                 Barcode = barcode,
@@ -2514,14 +2546,21 @@ namespace label_program
                                 ExpirationDate = NewErpRepository.ToIsoDate(prod_period), // 소비기한 만료일(제조일 + pe_day)
                                 CounterpartyCode = co_code, // 농가 거래처코드(바코드 co_code 원천) → counterparty_legacy_code
                                 CarcassNo = prod_dnum,      // 도체번호 → carcass_no
-                                BGradeFlag = checkBox1.Checked, // 하자(B급) → b_grade_flag (레거시 prod_hajaflag)
+                                BGradeFlag = _bGradeFlag, // 하자(B급) → b_grade_flag (레거시 prod_hajaflag)
                                 ProvisionalUnitCost = decimal.TryParse(prod_punitcost, out var _c) ? _c : (decimal?)null,
                                 AgeMonths = _agem > 0 ? _agem : (int?)null
-                            }).GetAwaiter().GetResult();
+                            }));
                         }
                         catch (Exception _ex)
                         {
-                            Console.WriteLine("new_erp 발급 실패: " + _ex);
+                            // ERP 전송 실패는 NewErpRepository 안에서 pending 으로 처리(재전송)되므로 여기까지 오지 않는다.
+                            //   여기로 오는 건 로컬 저장 실패 등 하드오류 — 어디에도 기록이 없는데 라벨을 인쇄하면 실물·기록이
+                            //   어긋난다. 인쇄하지 말고 알린 뒤 중단한다.
+                            WriteLog(logFilePath, $"[{DateTime.Now}] new_erp 발급 하드 실패(인쇄 중단): {_ex}");
+                            alert_box issueAlert = new alert_box("발급 저장에 실패했습니다. 라벨을 인쇄하지 않았습니다.\n다시 시도해 주세요.");
+                            issueAlert.StartPosition = FormStartPosition.CenterScreen;
+                            issueAlert.ShowDialog();
+                            return;
                         }
 
 
@@ -2774,51 +2813,25 @@ namespace label_program
             idleTimer.Start();
         }
 
-        private void IdleTimer_Tick(object sender, EventArgs e)
+        private async void IdleTimer_Tick(object sender, EventArgs e)
         {
+            // async void 로 await 하는 동안 타이머가 재진입(overlap)해 PushPending 이 겹치지 않도록
+            //   틱 시작에 멈추고, 끝의 idleTimer.Start() 로 다시 무장한다(한 번에 한 틱).
+            idleTimer.Stop();
             try
             {
-                using (Ping ping = new Ping())
+                // 연결 지표(ON/OFF)는 인터넷 ping 으로만 판정한다. 과거엔 레거시 erp MySQL(폐기 예정)에 접속해 확인했는데,
+                //   곧 사라질 서버라 매 틱 UI 스레드를 접속 타임아웃만큼 멈추게 했다 → 제거. ping 도 UI 스레드에서 돌리면
+                //   네트워크가 끊길 때 멈추므로 Task.Run(백그라운드)에서 돌리고, 결과만 UI(label4)에 반영한다.
+                bool online = await Task.Run(() =>
                 {
-                    PingReply reply = ping.Send("8.8.8.8");
-
-                    if (reply.Status == IPStatus.Success)
-                    {
-
-                        try
-                        {
-                            // MySqlConnection 객체 생성 
-                            using (MySqlConnection connection = new MySqlConnection(ConnectionHelper.GetConnectionString("erp")))
-                            {
-                                // 데이터베이스 연결 열기
-                                connection.Open();
-
-                                // 연결 확인
-                                if (connection.State == System.Data.ConnectionState.Open)
-                                {
-                                    label4.Text = "ON";
-                                    label4.BackColor = Color.LightGreen;
-                                }
-                                else
-                                {
-
-                                }
-                            }
-                        }
-                        catch (Exception ex)
-                        {
-                            Console.WriteLine("오류 발생: " + ex.Message);
-                        }
-
-                    }
-                    else
-                    {
-                        label4.Text = "OFF";
-                        label4.BackColor = Color.Red;
-                    }
-                }
+                    try { using (var ping = new Ping()) return ping.Send("8.8.8.8", 3000)?.Status == IPStatus.Success; }
+                    catch { return false; }
+                });
+                label4.Text = online ? "ON" : "OFF";
+                label4.BackColor = online ? Color.LightGreen : Color.Red;
             }
-            catch (PingException)
+            catch
             {
                 label4.Text = "OFF";
                 label4.BackColor = Color.Red;
@@ -2830,7 +2843,8 @@ namespace label_program
             try
             {
                 var _pushRepo = new NewErpRepository(ConnectionHelper.GetConnectionString("local"), GlobalVariables.com_type);
-                _pushRepo.PushPendingAsync().GetAwaiter().GetResult();
+                // ★ Task.Run(백그라운드) — UI 스레드(타이머)에서 직접 .GetResult() 하면 데드락(영구 멈춤).
+                await Task.Run(() => _pushRepo.PushPendingAsync());
             }
             catch (Exception _pushEx)
             {
@@ -2953,6 +2967,9 @@ namespace label_program
 
         private static void ProcessLine(string line, Form1 form)
         {
+            // 시리얼 수신은 백그라운드 스레드. 폼이 닫히는 중이거나 핸들이 아직/이미 없으면 form.Invoke 가
+            //   ObjectDisposedException/InvalidOperationException 을 던진다 → 처리 전에 안전하게 건너뛴다.
+            if (form == null || form.IsDisposed || !form.IsHandleCreated) return;
 
             string logFilePath = "log.txt"; // 로그 파일 경로
             string logMessage = $"[{DateTime.Now}] low log : {line}";
@@ -3001,7 +3018,11 @@ namespace label_program
                     if (form.weight_type == "1")
                     {
                         
-                        if (double.TryParse(form.textBox12.Text, out double number12))
+                        // 시리얼 DataReceived 는 백그라운드 스레드 — textBox12(컨트롤) 직접 읽기는 cross-thread 예외.
+                        //   UI 스레드(Invoke)에서 값을 먼저 읽어온 뒤 사용한다.
+                        string _tareText = "";
+                        form.Invoke((MethodInvoker)delegate { _tareText = form.textBox12.Text; });
+                        if (double.TryParse(_tareText, out double number12))
                         {
                             // textBox13.Text를 double로 파싱
                             if (double.TryParse(weight_data, out double number13))
@@ -3193,9 +3214,10 @@ namespace label_program
                     sqlServerConnection.Open();
 
                     // new_erp: prod_id = 바코드. production_stock 에서 바코드 확인(재출력 대상).
-                    string query = $"SELECT barcode as prod_barcode from production_stock where barcode = '{prod_id}' and delete_flag=0 limit 1 ";
+                    string query = "SELECT barcode as prod_barcode from production_stock where barcode = @bc and delete_flag=0 limit 1 ";
 
                     MySqlCommand command = new MySqlCommand(query, sqlServerConnection);
+                    command.Parameters.AddWithValue("@bc", prod_id);
                     try
                     {
                         using (MySqlDataReader reader = command.ExecuteReader())
@@ -3354,12 +3376,17 @@ namespace label_program
                     // new_erp: 생산이력 — production_stock 스냅샷(레거시 컬럼명으로 alias 해 아래 채움 loop 재사용).
                     //   co_name(거래처명)은 미보유라 counterparty_legacy_code(농가 거래처코드)로 표시.
                     string _co = ErpApiClient.ResolveCompanyId(GlobalVariables.com_type);
-                    string sql = $"select barcode as prod_id, product_code as pro_code, product_name as pro_name, ";
-                    sql += $" counterparty_legacy_code as co_name, weight as prod_weight, trace_number as prod_inum, ";
-                    sql += $" carcass_no as prod_dnum, b_grade_flag as prod_hajaflag from production_stock ";
-                    sql += $" WHERE company_id = '{_co}' and delete_flag = 0 and produced_date = '{NewErpRepository.ToIsoDate(serch_date)}' and barcode like '%{serch_barcode}%' ";
+                    // serch_barcode 는 사용자 자유입력(검색창) — 문자열 보간 시 따옴표로 쿼리가 깨지거나 주입된다. 파라미터화.
+                    string sql = "select barcode as prod_id, product_code as pro_code, product_name as pro_name, " +
+                        " counterparty_legacy_code as co_name, weight as prod_weight, trace_number as prod_inum, " +
+                        " carcass_no as prod_dnum, b_grade_flag as prod_hajaflag from production_stock " +
+                        " WHERE company_id = @co and delete_flag = 0 and produced_date = @pd and barcode like @bc ";
 
-                    MySqlDataAdapter adpt = new MySqlDataAdapter(sql, conn2);
+                    MySqlCommand cmd2 = new MySqlCommand(sql, conn2);
+                    cmd2.Parameters.AddWithValue("@co", _co);
+                    cmd2.Parameters.AddWithValue("@pd", NewErpRepository.ToIsoDate(serch_date));
+                    cmd2.Parameters.AddWithValue("@bc", "%" + serch_barcode + "%");
+                    MySqlDataAdapter adpt = new MySqlDataAdapter(cmd2);
 
 
                     adpt.Fill(ds, "test1");

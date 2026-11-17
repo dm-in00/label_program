@@ -105,8 +105,8 @@ namespace label_program
                     sql += $"CASE o.work_method WHEN '자체생산' THEN '1' WHEN '냉동변환' THEN '2' WHEN '제품변환' THEN '3' ELSE '' END AS os_conversion, ";
                     sql += $"COUNT(*) AS cnt ";
                     sql += $"FROM production_order o JOIN production_order_detail d ON d.id = o.id ";
-                    sql += $"WHERE d.company_id = '{_co}' AND o.production_date = '{NewErpRepository.ToIsoDate(om_date)}' ";
-                    sql += $"GROUP BY o.work_method";
+                    sql += "WHERE d.company_id = @co AND o.production_date = @pd ";
+                    sql += "GROUP BY o.work_method";
 
                     // SQL 연결 및 명령 설정
                     using (MySqlConnection connect = new MySqlConnection(Conn))
@@ -114,6 +114,8 @@ namespace label_program
                         connect.Open();
                         using (MySqlCommand cmd = new MySqlCommand(sql, connect))
                         {
+                            cmd.Parameters.AddWithValue("@co", _co);
+                            cmd.Parameters.AddWithValue("@pd", NewErpRepository.ToIsoDate(om_date));
                             using (MySqlDataReader reader = cmd.ExecuteReader())
                             {
                                 while (reader.Read())
@@ -172,7 +174,7 @@ namespace label_program
                     sql += $" '' AS md_code, d.grade AS pc_code, "; // pc_code=등급 → 제품버튼 필터(부위는 화면 버튼으로 선택)
                     sql += $" o.branch_id AS branch_id "; // 도체 지점 → 기본생산/예약 회색 판정용
                     sql += $" FROM production_order o JOIN production_order_detail d ON d.id = o.id ";
-                    sql += $" WHERE d.company_id = '{_coId}' AND o.production_date = '{NewErpRepository.ToIsoDate(om_date)}' ";
+                    sql += " WHERE d.company_id = @co AND o.production_date = @pd ";
 
                     if (om_type == "all")
                     {
@@ -197,7 +199,10 @@ namespace label_program
 
                     sql += " order by d.id asc";
 
-                    MySqlDataAdapter adpt = new MySqlDataAdapter(sql, conn2);
+                    MySqlCommand listCmd = new MySqlCommand(sql, conn2);
+                    listCmd.Parameters.AddWithValue("@co", _coId);
+                    listCmd.Parameters.AddWithValue("@pd", NewErpRepository.ToIsoDate(om_date));
+                    MySqlDataAdapter adpt = new MySqlDataAdapter(listCmd);
 
 
                     adpt.Fill(ds, "test1");
@@ -434,8 +439,8 @@ namespace label_program
         {
             int scrollAmount = 10;
 
-            // 현재 스크롤 위치에서 일정 수치만큼 내리기
-            if (listView1.Items.Count > 0)
+            // 현재 스크롤 위치에서 일정 수치만큼 내리기 (TopItem 은 항목이 있어도 null 일 수 있어 null 체크)
+            if (listView1.Items.Count > 0 && listView1.TopItem != null)
             {
                 int newTopIndex = Math.Max(0, listView1.TopItem.Index - scrollAmount);
                 listView1.TopItem = listView1.Items[newTopIndex];
@@ -466,7 +471,7 @@ namespace label_program
             LoadData(om_date, "4");
         }
 
-        private void button6_Click(object sender, EventArgs e)
+        private async void button6_Click(object sender, EventArgs e)
         {
             // 자료수신 = Form1 이 현재 선택한 날짜(GlobalVariables.prod_date)로 수신한다.
             //   Form3 오픈 시 넘겨받은 om_date 는 그 뒤 Form1 에서 날짜를 바꿨으면 stale 이므로, 클릭 시점 최신값으로 갱신.
@@ -474,13 +479,21 @@ namespace label_program
                 om_date = GlobalVariables.prod_date;
 
             // new_erp: 작업지시 가져오기 = 전체 동기화(작업지시/제품/마스터/보고번호). 레거시 erp→local mc_* 복사 대체.
+            //   ★ 반드시 Task.Run(백그라운드)에서 — UI 스레드에서 직접 .GetResult() 하면 async continuation 이
+            //     멈춘 UI 스레드로 못 돌아와 데드락(영구 멈춤)이 난다(Program.cs 부팅 동기화와 동일 이유).
+            var _btn = sender as Control;
+            if (_btn != null) _btn.Enabled = false;   // 동기화 중 중복 클릭 방지
             try
             {
-                NewErpRepository.RunFullSync(ConnectionHelper.GetConnectionString("local"), GlobalVariables.com_type, NewErpRepository.ToIsoDate(om_date));
+                await Task.Run(() => NewErpRepository.RunFullSync(ConnectionHelper.GetConnectionString("local"), GlobalVariables.com_type, NewErpRepository.ToIsoDate(om_date)));
             }
             catch (Exception _syncEx)
             {
                 MessageBox.Show($"작업지시 동기화 오류: {_syncEx.Message}", "Error", MessageBoxButtons.OK, MessageBoxIcon.Error);
+            }
+            finally
+            {
+                if (_btn != null) _btn.Enabled = true;
             }
 
 

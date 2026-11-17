@@ -512,7 +512,12 @@ namespace label_program
                 if (res != null && res.Success)
                     MarkSynced(localStockId, localLabelId, res.StockItemId, res.LabelId);
             }
-            catch (ErpApiException) { /* 오프라인/실패 — pending 유지, PushPendingAsync 로 재시도 */ }
+            catch (ErpApiException _ex)
+            {
+                // 오프라인/실패 — pending 유지, PushPendingAsync 로 재시도. 4xx(400/404 등)는 재시도해도
+                //   계속 실패하는 영구오류이므로 상태코드를 함께 남겨 반복 실패가 log.txt 에 드러나게 한다.
+                RepoLog($"발급 전송 실패(pending 유지): barcode={req.Barcode} status={_ex.StatusCode} body={_ex.ResponseBody}");
+            }
             return localLabelId;
         }
 
@@ -520,43 +525,52 @@ namespace label_program
         public async Task PushPendingAsync()
         {
             var pending = new List<(long stockId, long labelId, IssueRequest req)>();
+            // ★ 현재 회사(com_type)의 pending 만 재전송한다. 회사 필터가 없으면 오프라인 중 발급한 타회사 pending 을
+            //   사용자가 회사 전환 후 현재 회사로 잘못 재전송(교차회사 오귀속)하게 된다.
+            var currentCompany = ErpApiClient.ResolveCompanyId(_comType);
             using (var db = Open())
             using (var cmd = new MySqlCommand(@"SELECT s.id, l.id, s.barcode, s.raw_meat_record_id, s.product_code,
                         s.weight, DATE_FORMAT(s.produced_date,'%Y-%m-%d'), s.plant_id, s.processor_company_id,
                         s.shelf_life_days_snapshot, DATE_FORMAT(s.expires_at,'%Y-%m-%d'), s.product_report_code_snapshot, s.age_months,
                         s.counterparty_legacy_code, s.carcass_no
                     FROM production_stock s JOIN production_label l ON l.stock_item_id=s.id
-                    WHERE s.sync_status='pending'", db))
-            using (var r = cmd.ExecuteReader())
-                while (r.Read())
-                    pending.Add((r.GetInt64(0), r.GetInt64(1), new IssueRequest {
-                        ComType=_comType, Barcode=r.GetString(2), RawMeatRecordId=r.GetInt32(3), ProductCode=r.GetString(4),
-                        WeightKg=r.GetDecimal(5).ToString(), ProducedDate=r.IsDBNull(6)?null:r.GetString(6),
-                        PlantId=r.IsDBNull(7)?0:r.GetInt32(7), ProcessorCompanyId=r.IsDBNull(8)?null:r.GetString(8),
-                        ShelfLifeDays=r.IsDBNull(9)?(int?)null:r.GetInt32(9), ExpirationDate=r.IsDBNull(10)?null:r.GetString(10),
-                        ProductReportCode=r.IsDBNull(11)?null:r.GetString(11), AgeMonths=r.IsDBNull(12)?(int?)null:r.GetInt32(12),
-                        CounterpartyCode=r.IsDBNull(13)?null:r.GetString(13), CarcassNo=r.IsDBNull(14)?null:r.GetString(14) }));
+                    WHERE s.sync_status='pending' AND s.company_id=@co", db))
+            {
+                cmd.Parameters.AddWithValue("@co", currentCompany);
+                using (var r = cmd.ExecuteReader())
+                    while (r.Read())
+                        pending.Add((r.GetInt64(0), r.GetInt64(1), new IssueRequest {
+                            ComType=_comType, Barcode=r.GetString(2), RawMeatRecordId=r.GetInt32(3), ProductCode=r.GetString(4),
+                            WeightKg=r.GetDecimal(5).ToString(), ProducedDate=r.IsDBNull(6)?null:r.GetString(6),
+                            PlantId=r.IsDBNull(7)?0:r.GetInt32(7), ProcessorCompanyId=r.IsDBNull(8)?null:r.GetString(8),
+                            ShelfLifeDays=r.IsDBNull(9)?(int?)null:r.GetInt32(9), ExpirationDate=r.IsDBNull(10)?null:r.GetString(10),
+                            ProductReportCode=r.IsDBNull(11)?null:r.GetString(11), AgeMonths=r.IsDBNull(12)?(int?)null:r.GetInt32(12),
+                            CounterpartyCode=r.IsDBNull(13)?null:r.GetString(13), CarcassNo=r.IsDBNull(14)?null:r.GetString(14) }));
+            }
 
             foreach (var it in pending)
                 try {
                     var res = await ErpApiClient.IssueLabelAsync(it.req);
                     if (res != null && res.Success) MarkSynced(it.stockId, it.labelId, res.StockItemId, res.LabelId);
-                } catch (ErpApiException) { /* 계속 재시도 */ }
+                } catch (ErpApiException _ex) { RepoLog($"발급 재전송 실패: barcode={it.req.Barcode} status={_ex.StatusCode} body={_ex.ResponseBody}"); }
 
             // 삭제 pending 재전송(오프라인 중 삭제된 라벨) — 레거시 mc_productiondelete 재시도 대응
             var delPending = new List<(string barcode, string reason, string by)>();
             using (var db = Open())
             using (var cmd = new MySqlCommand(@"SELECT barcode, delete_reason, deleted_by
-                    FROM production_label WHERE sync_status='delete_pending'", db))
-            using (var r = cmd.ExecuteReader())
-                while (r.Read())
-                    delPending.Add((r.GetString(0), r.IsDBNull(1) ? null : r.GetString(1), r.IsDBNull(2) ? null : r.GetString(2)));
+                    FROM production_label WHERE sync_status='delete_pending' AND company_id=@co", db))
+            {
+                cmd.Parameters.AddWithValue("@co", currentCompany);
+                using (var r = cmd.ExecuteReader())
+                    while (r.Read())
+                        delPending.Add((r.GetString(0), r.IsDBNull(1) ? null : r.GetString(1), r.IsDBNull(2) ? null : r.GetString(2)));
+            }
 
             foreach (var d in delPending)
                 try {
                     await ErpApiClient.DeleteLabelAsync(_comType, d.barcode, d.reason, d.by);
                     MarkDeleteSynced(d.barcode);
-                } catch (ErpApiException) { /* 계속 재시도 */ }
+                } catch (ErpApiException _ex) { RepoLog($"삭제 재전송 실패: barcode={d.barcode} status={_ex.StatusCode} body={_ex.ResponseBody}"); }
         }
 
         /// <summary>냉동전환 — 로컬 갱신 + 새 ERP 전송(바코드 기준).</summary>
@@ -565,7 +579,8 @@ namespace label_program
             using (var db = Open())
                 Exec(db, "UPDATE production_stock SET production_group='냉동변환', storage_type='frozen', updated_at=NOW() WHERE barcode=@bc",
                     p => p("@bc", barcode));
-            try { await ErpApiClient.ConvertFrozenAsync(_comType, barcode); } catch (ErpApiException) { }
+            try { await ErpApiClient.ConvertFrozenAsync(_comType, barcode); }
+            catch (ErpApiException _ex) { RepoLog($"냉동전환 전송 실패: barcode={barcode} status={_ex.StatusCode} body={_ex.ResponseBody}"); }
         }
 
         /// <summary>라벨 삭제 — 로컬 소프트삭제 + 새 ERP 전송.</summary>
@@ -583,9 +598,10 @@ namespace label_program
                 await ErpApiClient.DeleteLabelAsync(_comType, barcode, reason, issuedBy);
                 MarkDeleteSynced(barcode);
             }
-            catch (ErpApiException)
+            catch (ErpApiException _ex)
             {
                 // 오프라인/실패 — delete_pending 표시(레거시 server_transfer_fg='N' 대응). PushPendingAsync 로 재전송.
+                RepoLog($"삭제 전송 실패(delete_pending 표시): barcode={barcode} status={_ex.StatusCode} body={_ex.ResponseBody}");
                 using (var db = Open())
                     Exec(db, "UPDATE production_label SET sync_status='delete_pending' WHERE barcode=@bc", p => p("@bc", barcode));
             }

@@ -41,14 +41,19 @@ namespace Label_program
                 DataSet ds = new DataSet();
                 // new_erp: 생산내역 — production_stock 스냅샷(레거시 컬럼명으로 alias). co_name은 counterparty_legacy_code(농가 거래처코드)로 표시.
                 string _co = ErpApiClient.ResolveCompanyId(GlobalVariables.com_type);
-                string sql = $"select barcode as prod_id, product_code as pro_code, product_name as pro_name, ";
-                sql += $" counterparty_legacy_code as co_name, weight as prod_weight, trace_number as prod_inum, ";
-                sql += $" barcode as prod_barcode, b_grade_flag as prod_hajaflag, '01' as cu_code from production_stock ";
-                sql += $" WHERE company_id = '{_co}' and delete_flag = 0 and trace_number = '{prod_inum}' ";
-                sql += $" and produced_date = '{NewErpRepository.ToIsoDate(om_date)}'";
-                sql += $" order by id desc";
+                // trace_number(prod_inum)은 외부 입력이라 파라미터화(따옴표로 쿼리 깨짐/주입 방지).
+                string sql = "select barcode as prod_id, product_code as pro_code, product_name as pro_name, " +
+                    " counterparty_legacy_code as co_name, weight as prod_weight, trace_number as prod_inum, " +
+                    " barcode as prod_barcode, b_grade_flag as prod_hajaflag, '01' as cu_code from production_stock " +
+                    " WHERE company_id = @co and delete_flag = 0 and trace_number = @tn " +
+                    " and produced_date = @pd" +
+                    " order by id desc";
 
-                MySqlDataAdapter adpt = new MySqlDataAdapter(sql, conn2);
+                MySqlCommand cmd2 = new MySqlCommand(sql, conn2);
+                cmd2.Parameters.AddWithValue("@co", _co);
+                cmd2.Parameters.AddWithValue("@tn", prod_inum);
+                cmd2.Parameters.AddWithValue("@pd", NewErpRepository.ToIsoDate(om_date));
+                MySqlDataAdapter adpt = new MySqlDataAdapter(cmd2);
 
 
                 adpt.Fill(ds, "test1");
@@ -116,8 +121,8 @@ namespace Label_program
         {
             int scrollAmount = 10;
 
-            // 현재 스크롤 위치에서 일정 수치만큼 내리기
-            if (listView1.Items.Count > 0)
+            // 현재 스크롤 위치에서 일정 수치만큼 내리기 (TopItem 은 항목이 있어도 null 일 수 있어 null 체크)
+            if (listView1.Items.Count > 0 && listView1.TopItem != null)
             {
                 int newTopIndex = Math.Max(0, listView1.TopItem.Index - scrollAmount);
                 listView1.TopItem = listView1.Items[newTopIndex];

@@ -213,9 +213,12 @@ namespace label_program
 
                     DataSet ds = new DataSet();
 
-                    string sql = $"SELECT * from label_setting where label_no = '{i}' AND label_type = '{label_type}'";
+                    string sql = "SELECT * from label_setting where label_no = @no AND label_type = @lt";
 
-                    MySqlDataAdapter adpt = new MySqlDataAdapter(sql, conn);
+                    MySqlCommand labelCmd = new MySqlCommand(sql, conn);
+                    labelCmd.Parameters.AddWithValue("@no", i);
+                    labelCmd.Parameters.AddWithValue("@lt", label_type);
+                    MySqlDataAdapter adpt = new MySqlDataAdapter(labelCmd);
 
 
                     adpt.Fill(ds, "label_setting");
@@ -463,7 +466,7 @@ namespace label_program
 
         }
 
-        private void button7_Click(object sender, EventArgs e)
+        private async void button7_Click(object sender, EventArgs e)
         {
 
             using (MySqlConnection conn = new MySqlConnection(Conn))
@@ -471,9 +474,11 @@ namespace label_program
                 conn.Open();
                 DataSet ds = new DataSet();
 
-                string sql = $"SELECT count(*) as cnt from label_setting where label_type = '{label_type}'";
+                string sql = "SELECT count(*) as cnt from label_setting where label_type = @lt";
 
-                MySqlDataAdapter adpt = new MySqlDataAdapter(sql, conn);
+                MySqlCommand labelCmd = new MySqlCommand(sql, conn);
+                labelCmd.Parameters.AddWithValue("@lt", label_type);
+                MySqlDataAdapter adpt = new MySqlDataAdapter(labelCmd);
 
 
                 adpt.Fill(ds, "label_setting");
@@ -720,10 +725,11 @@ namespace label_program
                         if (oldComType != selectedValue3)
                         {
                             // 새 ERP 동기화(레거시 CopyData/CopyOrderData 대체).
-                            NewErpRepository.RunFullSync(
+                            //   ★ 반드시 Task.Run(백그라운드) — UI 스레드에서 직접 .GetResult() 하면 데드락(영구 멈춤).
+                            await Task.Run(() => NewErpRepository.RunFullSync(
                                 ConnectionHelper.GetConnectionString("local"),
                                 GlobalVariables.com_type,
-                                DateTime.Now.ToString("yyyy-MM-dd"));
+                                DateTime.Now.ToString("yyyy-MM-dd")));
                         }
                     }
                     catch (Exception ex)

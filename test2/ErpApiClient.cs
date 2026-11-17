@@ -30,10 +30,10 @@ namespace label_program
             if (!string.IsNullOrWhiteSpace(apiKey)) ApiKey = apiKey;
         }
 
-        // ★★★ 확인 필요 — com_type(1/2) → 새 ERP company_id ★★★
-        //   company_id "poom"  = 주식회사법인 품
-        //   company_id "jusik" = 농업회사법인 품
-        // 아래 매핑이 맞는지 반드시 확정할 것(돈/재고 귀속이 여기서 갈림). 틀리면 이 두 줄만 교체.
+        // com_type(1/2) → 새 ERP company_id. 운영 확정(2026-11-17): 1=poom, 2=jusik.
+        //   company_id "poom"  = 주식회사법인 품  (com_type 1)
+        //   company_id "jusik" = 농업회사법인 품  (com_type 2)
+        // 돈/재고 귀속이 여기서 갈린다 — 매핑 변경 시 이 두 줄만 교체.
         private static readonly Dictionary<string, string> CompanyByComType =
             new Dictionary<string, string>
             {
@@ -52,7 +52,10 @@ namespace label_program
         private static readonly JsonSerializerOptions JsonOpts = new JsonSerializerOptions
         {
             PropertyNameCaseInsensitive = true,
-            DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull
+            DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull,
+            // 서버(NestJS+pg)는 numeric/decimal 컬럼을 JSON 문자열로 반환한다(예: "minWeightKg":"1.000").
+            //   이 옵션이 없으면 decimal?/int? 필드 역직렬화가 예외를 던져 제품·작업지시 동기화가 통째로 중단된다.
+            NumberHandling = JsonNumberHandling.AllowReadingFromString
         };
 
         /// <summary>
