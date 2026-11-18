@@ -376,6 +376,7 @@ namespace label_program
         public string LivestockType { get; set; }
         public string LivestockKind { get; set; }
         public string StorageType { get; set; }
+        public string PartType { get; set; }        // 부위구분: meat(정육)/byproduct(부산물)/carcass/processed/wip/loss. 정육·부산물 버튼 필터용
         public string StandardCode { get; set; }
         public string StandardName { get; set; }
         public decimal? MinWeightKg { get; set; }

@@ -104,10 +104,27 @@ namespace label_program
                 {
                     db.Open();
                     using (var cmd = new MySqlCommand(sql, db)) { cmd.ExecuteNonQuery(); }
+                    // 기존 PC 보강 — CREATE TABLE IF NOT EXISTS 는 기존 테이블에 새 컬럼을 못 넣으므로 개별 보강.
+                    //   MySQL 은 ADD COLUMN IF NOT EXISTS 미지원 → information_schema 로 존재확인 후 ALTER.
+                    EnsureColumn(db, "product_type", "part_type", "VARCHAR(20) NULL"); // 정육/부산물 구분(byproduct/meat/...)
                 }
                 RepoLog("로컬 미러 스키마 보장 완료");
             }
             catch (Exception ex) { RepoLog($"로컬 스키마 보장 실패(무시): {ex.Message}"); }
+        }
+
+        /// <summary>컬럼이 없으면 추가(MySQL ADD COLUMN IF NOT EXISTS 미지원 대체). table/column/ddlType 은 코드 상수.</summary>
+        private static void EnsureColumn(MySqlConnection db, string table, string column, string ddlType)
+        {
+            using (var chk = new MySqlCommand(
+                "SELECT COUNT(*) FROM information_schema.COLUMNS WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME=@t AND COLUMN_NAME=@c", db))
+            {
+                chk.Parameters.AddWithValue("@t", table);
+                chk.Parameters.AddWithValue("@c", column);
+                if (Convert.ToInt64(chk.ExecuteScalar()) == 0)
+                    using (var alt = new MySqlCommand($"ALTER TABLE {table} ADD COLUMN {column} {ddlType}", db))
+                        alt.ExecuteNonQuery();
+            }
         }
 
         /// <summary>날짜 변경 시 중량수정 동기화 — 선택 생산일의 중량 보정건을 새 ERP에서 받아 로컬 반영.</summary>
@@ -152,12 +169,29 @@ namespace label_program
             return updated;
         }
 
-        /// <summary>작업지시 동기화 — production_order + production_order_detail upsert.</summary>
+        /// <summary>작업지시 동기화 — (회사, 생산일) 범위를 교체 후 production_order + production_order_detail upsert.
+        /// 서버가 취소분을 제외해 주므로 범위를 비우고 다시 채워야 로컬에 취소/삭제된 지시서가 남지 않는다.</summary>
         public async Task<int> SyncWorkOrdersAsync(string productionDate = null, int? branchId = null)
         {
             var list = await ErpApiClient.SyncWorkOrdersAsync(_comType, productionDate, branchId);
             using (var db = Open())
+            using (var tx = db.BeginTransaction())
             {
+                // 서버는 취소(cancelled) 지시서를 제외해 반환한다. UPSERT만 하면 취소/삭제된 지시서가 로컬에 남아
+                //   Form3 목록·개수에 계속 뜬다 → 동기화하는 (회사, 생산일) 범위를 먼저 비우고 다시 채운다(예약 동기화와 동일 패턴).
+                //   productionDate 가 없으면 범위를 특정 못 해 삭제를 건너뛴다(UPSERT만; 현재 호출부는 전부 날짜 지정).
+                //   주의: 서버 응답은 날짜당 limit(기본 1000)으로 상한 — 한 생산일 지시서가 1000건을 넘으면 초과분은 로컬에 안 남는다(실무상 발생 안 함).
+                if (!string.IsNullOrWhiteSpace(productionDate))
+                {
+                    using (var del = new MySqlCommand(
+                        "DELETE o, d FROM production_order o JOIN production_order_detail d ON d.id=o.id " +
+                        "WHERE d.company_id=@co AND o.production_date=@pd", db, tx))
+                    {
+                        del.Parameters.AddWithValue("@co", ErpApiClient.ResolveCompanyId(_comType));
+                        del.Parameters.AddWithValue("@pd", ToIsoDate(productionDate));
+                        del.ExecuteNonQuery();
+                    }
+                }
                 foreach (var w in list)
                 {
                     // detail(1두)
@@ -181,7 +215,7 @@ namespace label_program
                             p("@tx", w.Texture); p("@mt", w.Maturity); p("@yg", w.YieldGrade);
                             p("@mo", (object)w.MonthsOfAge ?? DBNull.Value); p("@eco", w.IsEcoFriendly ? 1 : 0);
                             p("@sd", (object)w.SlaughterDate ?? DBNull.Value); p("@jd", (object)w.JudgeDate ?? DBNull.Value);
-                        });
+                        }, tx);
                     // order(헤더, 1:1)
                     Exec(db, @"INSERT INTO production_order
                         (id, work_method, plant_id, branch_id, production_date, buyer_code, buyer_name, work_spec, order_status)
@@ -192,8 +226,9 @@ namespace label_program
                             p("@id", w.RawMeatRecordId); p("@wm", w.WorkMethod); p("@pl", (object)w.PlantId ?? DBNull.Value);
                             p("@br", (object)w.BranchId ?? DBNull.Value); p("@pd", (object)w.ProductionDate ?? DBNull.Value);
                             p("@bc", w.BuyerCode); p("@bn", w.BuyerName); p("@ws", w.WorkSpec); p("@os", w.OrderStatus);
-                        });
+                        }, tx);
                 }
+                tx.Commit();
             }
             return list.Count;
         }
@@ -426,22 +461,28 @@ namespace label_program
             return list.Count;
         }
 
-        /// <summary>제품 마스터 동기화 — product_type upsert(발급 선택 목록).</summary>
+        /// <summary>제품 마스터 동기화 — 회사분 교체 후 product_type 삽입(발급 선택 목록). 서버에서 삭제/비활성된
+        /// 제품이 로컬에 남아 계속 선택되지 않도록 회사분을 비우고 다시 채운다(보고번호/기본부위 동기화와 동일).</summary>
         public async Task<int> SyncProductsAsync()
         {
             var list = await ErpApiClient.SyncProductsAsync(_comType);
+            var co = ErpApiClient.ResolveCompanyId(_comType);
             using (var db = Open())
+            using (var tx = db.BeginTransaction())
             {
+                // product_type 은 로컬 캐시라 FK 없음 — 회사분 삭제 안전. 제품 피드는 전체 집합을 반환한다.
+                using (var del = new MySqlCommand("DELETE FROM product_type WHERE company_id=@co", db, tx))
+                { del.Parameters.AddWithValue("@co", co); del.ExecuteNonQuery(); }
                 foreach (var pr in list)
                 {
                     Exec(db, @"INSERT INTO product_type
                         (id, company_id, product_type_code, name, part_code, grade_code, grade_label, storage_type,
                          livestock_type, livestock_kind, sort_order, is_active, tax_type, latest_unit_cost,
-                         production_quantity, deduction_weight_kg, shelf_life_days)
-                        VALUES (@id,@co,@code,@nm,@partcode,@gc,@gl,@st,@lt,@lk,@so,1,'',@uc,@pq,@dw,@sld)
+                         production_quantity, deduction_weight_kg, shelf_life_days, part_type)
+                        VALUES (@id,@co,@code,@nm,@partcode,@gc,@gl,@st,@lt,@lk,@so,1,'',@uc,@pq,@dw,@sld,@pt)
                         ON DUPLICATE KEY UPDATE name=@nm, part_code=@partcode, grade_code=@gc, grade_label=@gl, storage_type=@st,
                          livestock_type=@lt, livestock_kind=@lk, sort_order=@so, latest_unit_cost=@uc,
-                         production_quantity=@pq, deduction_weight_kg=@dw, shelf_life_days=@sld, updated_at=NOW()",
+                         production_quantity=@pq, deduction_weight_kg=@dw, shelf_life_days=@sld, part_type=@pt, updated_at=NOW()",
                         p => {
                             // ProductDto 엔 id 가 없으니 code 기반 임시 id(음수 해시) — ERP id 는 발급 시 미사용.
                             p("@id", -Math.Abs((_comType + ":" + pr.ProductTypeCode).GetHashCode()));
@@ -453,8 +494,10 @@ namespace label_program
                             p("@pq", (object)pr.ProductionQuantity ?? DBNull.Value);
                             p("@dw", (object)pr.DeductionWeightKg ?? DBNull.Value);
                             p("@sld", (object)pr.ShelfLifeDays ?? DBNull.Value);
-                        });
+                            p("@pt", (object)pr.PartType ?? DBNull.Value);
+                        }, tx);
                 }
+                tx.Commit();
             }
             return list.Count;
         }

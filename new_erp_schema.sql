@@ -124,6 +124,7 @@ CREATE TABLE IF NOT EXISTS product_type (
   production_quantity            INT           NULL,  -- 로컬 전용: 생산제한수량(레거시 prop_qty, products sync denormalized)
   deduction_weight_kg            DECIMAL(8,3)  NULL,  -- 로컬 전용: 부위 공제중량(참고, products sync)
   shelf_life_days                INT           NULL,  -- 로컬 전용: 소비기한 일수(레거시 pe_day, products sync denormalized)
+  part_type                      VARCHAR(20)   NULL,  -- 로컬 전용: 부위구분 meat/byproduct/... (products sync, 정육·부산물 버튼 필터용)
   created_at                     DATETIME      NULL,
   updated_at                     DATETIME      NULL,
   PRIMARY KEY (id),

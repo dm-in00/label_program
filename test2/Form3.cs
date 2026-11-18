@@ -37,6 +37,20 @@ namespace label_program
             om_date = data;
         }
 
+        /// <summary>
+        /// Form1 달력 날짜가 바뀌면 호출된다 — 작업지시 목록을 새 날짜(yyyyMMdd)로 다시 조회한다.
+        /// 현재 구분 탭(Program.om_search_type)은 유지. Form1 과 같은 UI 스레드에서 호출되므로 직접 LoadData.
+        /// </summary>
+        public void RefreshForDate(string prodDateYyyyMMdd)
+        {
+            if (string.IsNullOrEmpty(prodDateYyyyMMdd)) return;
+            if (!IsHandleCreated || IsDisposed) return;
+            om_date = prodDateYyyyMMdd;
+            // LoadData 는 append-only(Items.Add)라 다른 호출부처럼 먼저 비워야 날짜 변경 시 이전 행이 쌓이지 않는다.
+            listView1.Items.Clear();
+            LoadData(om_date, Program.om_search_type);
+        }
+
 
         private void Form3_Load(object sender, EventArgs e)
         {
@@ -167,7 +181,7 @@ namespace label_program
                     sql += $" CASE o.work_method WHEN '자체생산' THEN '1' WHEN '냉동변환' THEN '2' WHEN '제품변환' THEN '3' ELSE '1' END AS os_conversion, ";
                     sql += $" DATE_FORMAT(o.production_date,'%Y%m%d') AS os_expiration_date, ";  // 변환일 표시(=생산일)
                     sql += $" d.trace_number AS os_inum, d.id AS om_code, '1' AS os_no, ";
-                    sql += $" o.buyer_code AS co_code, o.buyer_name AS co_name, ";
+                    sql += $" o.buyer_code AS co_code, d.farmer_name AS co_name, "; // 농가명=farmer_name (buyer_name 은 비어있음)
                     sql += $" d.product_name AS md_name, d.grade AS pc_name, ";
                     sql += $" d.cold_weight AS os_coldweight, d.carcass_number AS os_dnum, ";
                     sql += $" CASE WHEN d.is_eco_friendly=1 THEN '2' ELSE '1' END AS os_eco_type, ";

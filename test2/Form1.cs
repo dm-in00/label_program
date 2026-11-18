@@ -1069,28 +1069,53 @@ namespace label_program
                         //   등급(작업지시 = textBox2.Tag)+냉장/냉동(버튼 종류)으로만 필터. 등급은 grade_label/grade_code 관용 매칭.
                         string _co = ErpApiClient.ResolveCompanyId(GlobalVariables.com_type);
                         string _grade = textBox2.Tag == null ? "" : textBox2.Tag.ToString();
+                        // 등급 정규화 — 작업지시 등급 "1++B"(육질+육량 A/B/C)에서 끝 육량등급을 떼어 "1++"로. 제품 grade_label 과 매칭.
+                        string _gradeNorm = _grade.Trim();
+                        if (_gradeNorm.Length > 1)
+                        {
+                            char _last = char.ToUpper(_gradeNorm[_gradeNorm.Length - 1]);
+                            if (_last == 'A' || _last == 'B' || _last == 'C')
+                                _gradeNorm = _gradeNorm.Substring(0, _gradeNorm.Length - 1);
+                        }
+                        // 축종 — 작업지시 제품명(textBox1: "한우거세"/"한우암소")에서 성별 도출 → product_type.livestock_type(castrated/female).
+                        string _prodName = textBox1.Text ?? "";
+                        string _livestock = _prodName.Contains("거세") ? "castrated" : (_prodName.Contains("암") ? "female" : "");
+
                         sql = "SELECT product_type_code AS pro_code, name AS pro_name, part_code AS part_code, " +
                             " COALESCE(NULLIF(primary_label_product_name,''), name) AS pro_labelname01, " +
                             " CASE WHEN storage_type='frozen' THEN '02' ELSE '01' END AS cu_code, sort_order " +
                             " FROM product_type WHERE company_id=@co AND is_active=1 ";
 
-                        bool gradeUsed = false;
+                        bool gradeUsed = false, livestockUsed = false;
                         if (textBox2.Text == "재공품" || textBox2.Text == "가공품")
                         {
-                            // 재공품/가공품 — 등급 무관, 전 부위 표시(작업자가 버튼 클릭으로 부위 선택)
+                            // 재공품/가공품 — 등급/축종 무관, 전 부위 표시(작업자가 버튼 클릭으로 부위 선택)
                         }
                         else
                         {
-                            if (_grade != "") { sql += " AND (grade_label=@grade OR grade_code=@grade) "; gradeUsed = true; } // 등급(작업지시)
-                            if (type == "1") sql += " AND storage_type='chilled' ";      // 냉장 부분육
-                            else if (type == "2") sql += " AND storage_type='frozen' ";  // 냉동 부분육
-                            // type "3"(제품)·"4"(특수): 냉장/냉동 구분 없이 등급만
+                            // 축종(성별) — 전 버튼 공통. 미분류(livestock_type NULL)는 통과시켜 과잉제외 방지.
+                            if (_livestock != "") { sql += " AND (livestock_type=@lt OR livestock_type IS NULL) "; livestockUsed = true; }
+                            if (type == "1" || type == "2")
+                            {
+                                // 냉장(1)/냉동(2) = 정육. 등급 매칭 + 보관구분 + 부산물 제외.
+                                //   등급은 정확일치 또는 "1++(9)" 형태(마블링 세분) 포함. 부산물 제외는 lenient(part_type 미분류 null 은 통과).
+                                if (_gradeNorm != "") { sql += " AND (grade_label=@grade OR grade_label LIKE CONCAT(@grade,'(%')) "; gradeUsed = true; }
+                                sql += (type == "1") ? " AND storage_type='chilled' " : " AND storage_type='frozen' ";
+                                sql += " AND (part_type IS NULL OR part_type <> 'byproduct') ";
+                            }
+                            else if (type == "3")
+                            {
+                                // 부산물 — part_type='byproduct' 만(부산물은 육질등급 무관이라 등급 필터 미적용).
+                                sql += " AND part_type = 'byproduct' ";
+                            }
+                            // type "4"(함박) 등: 추가 필터 없음(기존 동작 유지)
                         }
                         sql += " ORDER BY sort_order ASC, product_type_code ASC ";
 
                         MySqlCommand prodCmd = new MySqlCommand(sql, conn);
                         prodCmd.Parameters.AddWithValue("@co", _co);
-                        if (gradeUsed) prodCmd.Parameters.AddWithValue("@grade", _grade);
+                        if (gradeUsed) prodCmd.Parameters.AddWithValue("@grade", _gradeNorm);
+                        if (livestockUsed) prodCmd.Parameters.AddWithValue("@lt", _livestock);
                         MySqlDataAdapter adpt = new MySqlDataAdapter(prodCmd);
                         adpt.Fill(ds, "product_type");
 
@@ -1839,6 +1864,12 @@ namespace label_program
                     textBox16.Text = "";
                     textBox17.Text = "";
                     textBox18.Text = "";
+                    // 달력 날짜가 바뀌면 열려있는 작업지시 창(Form3)도 같은 날짜로 자동 갱신.
+                    //   set_order 로 그 날짜 작업지시가 로컬 미러에 동기화된 직후라 바로 목록에 반영된다.
+                    //   Form3 은 같은 UI 스레드라 직접 호출 가능(await 뒤라 UI 스레드로 복귀한 상태).
+                    //   방금 동기화한 바로 그 날짜(prodDateIso)를 넘긴다(await 중 사용자가 또 바꿔도 동기화한 날짜와 일치).
+                    if (form3 != null && !form3.IsDisposed)
+                        form3.RefreshForDate(prodDateIso.Replace("-", ""));
                 } while (_dateSyncPending);
             }
             finally
