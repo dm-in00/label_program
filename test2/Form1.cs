@@ -695,8 +695,18 @@ namespace label_program
 
                 DataSet ds = new DataSet();
                 // new_erp production_stock 기준(레거시 mc_production 대체). 개체번호(trace)+생산일 필터.
-                string sql = "select s.barcode, s.product_code, s.product_name, s.weight, s.trace_number, " +
-                             "s.production_group, s.b_grade_flag " +
+                // 가공번호 = PC번호 + 생산일(YYYYMMDD) + 그 날짜 발급순번(4자리, 0001부터). 레거시 채번식 재현.
+                //   순번 = 같은 회사·생산일의 (삭제 안 된) 재고 중 이 행(id)까지의 누계. id 순으로 안정적.
+                string sql = "select s.id, " +
+                             // 가공번호: 저장된 production_no 우선, 없으면(구행) PC번호+생산일+그날 순번으로 계산.
+                             "COALESCE(NULLIF(s.production_no,''), CONCAT(@pcno, DATE_FORMAT(s.produced_date,'%Y%m%d'), " +
+                             " LPAD((select count(*) from production_stock x where x.company_id=s.company_id and x.produced_date=s.produced_date and x.delete_flag=0 and x.id<=s.id),4,'0'))) as proc_no, " +
+                             "s.barcode, s.product_code, s.product_name, s.weight, s.trace_number, " +
+                             "s.production_group, s.b_grade_flag, " +
+                             // 품목명: production_stock.product_name 은 비어있으므로 제품마스터(product_type.name)에서 조회해 목록 [3]에 노출.
+                             "(select pt.name from product_type pt where pt.company_id=s.company_id and pt.product_type_code=s.product_code limit 1) as pt_name, " +
+                             // 농가명: production_stock 자체엔 없으므로 개체번호(trace)로 작업지시 상세에서 조회해 목록 [5]에 노출.
+                             "(select d.farmer_name from production_order_detail d where d.trace_number=s.trace_number limit 1) as farmer_name " +
                              "from production_stock s " +
                              "where s.company_id=@co and s.delete_flag=0 and s.trace_number=@prod_inum ";
 
@@ -714,6 +724,7 @@ namespace label_program
                 adpt.SelectCommand.Parameters.AddWithValue("@co", ErpApiClient.ResolveCompanyId(GlobalVariables.com_type));
                 adpt.SelectCommand.Parameters.AddWithValue("@prod_inum", prod_inum);
                 adpt.SelectCommand.Parameters.AddWithValue("@om_date", NewErpRepository.ToIsoDate(om_date));
+                adpt.SelectCommand.Parameters.AddWithValue("@pcno", pc_no); // 가공번호 PC번호 접두
 
                 adpt.Fill(ds, "test1");
 
@@ -722,11 +733,12 @@ namespace label_program
                     string bc = ds.Tables[0].Rows[i]["barcode"].ToString();
 
                     ListViewItem lvi = new ListViewItem((i + 1).ToString());
-                    lvi.SubItems.Add(bc);                                                   // [1] 바코드(삭제/전환 키)
+                    lvi.Name = bc;                                                           // 바코드는 삭제/전환/선택 키로 보관(화면 미표시). SubItems[1]은 가공번호 표시용.
+                    lvi.SubItems.Add(ds.Tables[0].Rows[i]["proc_no"].ToString());            // [1] 가공번호 = ERP 재고 id(erp_stock_item_id, 레거시 PK). 미전송이면 로컬 id 폴백
                     lvi.SubItems.Add(ds.Tables[0].Rows[i]["product_code"].ToString());       // [2] 제품코드
-                    lvi.SubItems.Add(ds.Tables[0].Rows[i]["product_name"].ToString());       // [3] 제품명
+                    lvi.SubItems.Add(ds.Tables[0].Rows[i]["pt_name"].ToString());            // [3] 품목명(제품마스터 name)
                     lvi.SubItems.Add(ds.Tables[0].Rows[i]["weight"].ToString());             // [4] 중량
-                    lvi.SubItems.Add("");                                                     // [5] 업체명(새 ERP 미보유)
+                    lvi.SubItems.Add(ds.Tables[0].Rows[i]["farmer_name"].ToString());         // [5] 농가명(작업지시 상세에서 조회)
 
                     string result = bc.Length >= 5 ? bc.Substring(bc.Length - 5, 4) : bc;
 
@@ -1078,28 +1090,36 @@ namespace label_program
                                 _gradeNorm = _gradeNorm.Substring(0, _gradeNorm.Length - 1);
                         }
                         // 축종 — 작업지시 제품명(textBox1: "한우거세"/"한우암소")에서 성별 도출 → product_type.livestock_type(castrated/female).
+                        // 축종(성별). textBox1 = "거세"/"암소"/"비거세". "비거세"가 "거"를 포함하므로 암→비거→거 순.
+                        //   ★ 서버에 거세·비거세 제품이 둘 다 livestock_type='castrated' 로 등록돼 있어 livestock_type 만으론 못 가린다.
+                        //     → 거세는 이름에서 '비거세' 제외, 비거세는 '비거세'만 매칭(아래 WHERE).
                         string _prodName = textBox1.Text ?? "";
-                        string _livestock = _prodName.Contains("거세") ? "castrated" : (_prodName.Contains("암") ? "female" : "");
+                        string _sex = _prodName.Contains("암") ? "female"
+                            : (_prodName.Contains("비거") ? "bull"
+                            : (_prodName.Contains("거") ? "castrated" : ""));
 
                         sql = "SELECT product_type_code AS pro_code, name AS pro_name, part_code AS part_code, " +
                             " COALESCE(NULLIF(primary_label_product_name,''), name) AS pro_labelname01, " +
                             " CASE WHEN storage_type='frozen' THEN '02' ELSE '01' END AS cu_code, sort_order " +
                             " FROM product_type WHERE company_id=@co AND is_active=1 ";
 
-                        bool gradeUsed = false, livestockUsed = false;
+                        bool gradeUsed = false;
                         if (textBox2.Text == "재공품" || textBox2.Text == "가공품")
                         {
                             // 재공품/가공품 — 등급/축종 무관, 전 부위 표시(작업자가 버튼 클릭으로 부위 선택)
                         }
                         else
                         {
-                            // 축종(성별) — 전 버튼 공통. 미분류(livestock_type NULL)는 통과시켜 과잉제외 방지.
-                            if (_livestock != "") { sql += " AND (livestock_type=@lt OR livestock_type IS NULL) "; livestockUsed = true; }
+                            // 축종(성별) — 전 버튼 공통. 거세/비거세가 둘 다 castrated 라 이름으로 구분. 미분류(NULL)는 통과(과잉제외 방지).
+                            if (_sex == "female") sql += " AND (livestock_type='female' OR livestock_type IS NULL) ";
+                            else if (_sex == "castrated") sql += " AND (livestock_type='castrated' OR livestock_type IS NULL) AND name NOT LIKE '%비거세%' ";
+                            else if (_sex == "bull") sql += " AND name LIKE '%비거세%' ";
                             if (type == "1" || type == "2")
                             {
-                                // 냉장(1)/냉동(2) = 정육. 등급 매칭 + 보관구분 + 부산물 제외.
-                                //   등급은 정확일치 또는 "1++(9)" 형태(마블링 세분) 포함. 부산물 제외는 lenient(part_type 미분류 null 은 통과).
-                                if (_gradeNorm != "") { sql += " AND (grade_label=@grade OR grade_label LIKE CONCAT(@grade,'(%')) "; gradeUsed = true; }
+                                // 냉장(1)/냉동(2) = 정육. 등급 정확일치 + 보관구분 + 부산물 제외.
+                                //   등급키(_grade)는 Form3에서 이미 형식화됨(1++는 "1++(9)", 그 외 육질) → 정확일치해야
+                                //   1++(9) 도체는 1++(9) 제품만 뜬다(옛 체계 plain "1++"·다른 마블링 1++(7/8) 제외).
+                                if (_gradeNorm != "") { sql += " AND grade_label=@grade "; gradeUsed = true; }
                                 sql += (type == "1") ? " AND storage_type='chilled' " : " AND storage_type='frozen' ";
                                 sql += " AND (part_type IS NULL OR part_type <> 'byproduct') ";
                             }
@@ -1115,7 +1135,6 @@ namespace label_program
                         MySqlCommand prodCmd = new MySqlCommand(sql, conn);
                         prodCmd.Parameters.AddWithValue("@co", _co);
                         if (gradeUsed) prodCmd.Parameters.AddWithValue("@grade", _gradeNorm);
-                        if (livestockUsed) prodCmd.Parameters.AddWithValue("@lt", _livestock);
                         MySqlDataAdapter adpt = new MySqlDataAdapter(prodCmd);
                         adpt.Fill(ds, "product_type");
 
@@ -1859,18 +1878,17 @@ namespace label_program
                     string prodDateIso = dateTimePicker1.Value.ToString("yyyy-MM-dd");
                     // 네트워크 동기화는 UI 스레드 밖에서 — 화면 멈춤 방지.
                     await Task.Run(() => set_order(prodDateIso));
-                    list_view_set("", "");
-                    textBox15.Text = "";
-                    textBox16.Text = "";
-                    textBox17.Text = "";
-                    textBox18.Text = "";
-                    // 달력 날짜가 바뀌면 열려있는 작업지시 창(Form3)도 같은 날짜로 자동 갱신.
-                    //   set_order 로 그 날짜 작업지시가 로컬 미러에 동기화된 직후라 바로 목록에 반영된다.
-                    //   Form3 은 같은 UI 스레드라 직접 호출 가능(await 뒤라 UI 스레드로 복귀한 상태).
-                    //   방금 동기화한 바로 그 날짜(prodDateIso)를 넘긴다(await 중 사용자가 또 바꿔도 동기화한 날짜와 일치).
-                    if (form3 != null && !form3.IsDisposed)
-                        form3.RefreshForDate(prodDateIso.Replace("-", ""));
+                    // 과거: 여기서 list_view_set("","") 로 발급목록을 비우고 textBox15~18(업체/농가/개체/도체)도 비웠는데,
+                    //   ValueChanged 는 프로그램 시작 직후에도(초기 동기화) 발생한다. 그 비동기 동기화가 늦게 끝나면
+                    //   사용자가 방금 클릭한 작업지시의 필드/발급목록을 몇 초 뒤에 지워버리는 버그가 있었다
+                    //   (지시서 선택 → 제품 1개 떴다가 사라짐). 선택 맥락은 지시서 클릭(line 977)·발급(line 2127 등)에서
+                    //   list_view_set 으로 다시 채워지므로 여기서 강제로 비우지 않는다.
                 } while (_dateSyncPending);
+                // 달력 날짜가 바뀌면 열려있는 작업지시 창(Form3)도 갱신 — 단 루프의 모든 (대기)동기화가 끝난 뒤
+                //   '최종' 날짜로 한 번만. 루프 안에서 매 반복 갱신하면, 진행 중이던 옛 날짜 iteration 이 옛 날짜로
+                //   갱신해 목록이 (예: 10/1→10/20) 깜빡인다. 최종 dateTimePicker1 값으로만 반영한다.
+                if (form3 != null && !form3.IsDisposed)
+                    form3.RefreshForDate(dateTimePicker1.Value.ToString("yyyyMMdd"));
             }
             finally
             {
@@ -1903,6 +1921,17 @@ namespace label_program
                 WriteLog(logFilePath, $"[{DateTime.Now}] 중량수정 동기화 오류 : {_weEx.Message}");
             }
 
+            // new_erp: 제품정정 동기화 — 선택 생산일의 '제품오발급 정정 대기'건을 가공번호로 찾아 제품코드/바코드를
+            //   재생성하고 새 바코드를 서버로 되돌린다(중량수정과 동일 시점). 물리 라벨은 작업자가 수동 재출력.
+            try
+            {
+                NewErpRepository.RunProductEditSync(ConnectionHelper.GetConnectionString("local"), GlobalVariables.com_type, prodDateIso);
+            }
+            catch (Exception _peEx)
+            {
+                WriteLog(logFilePath, $"[{DateTime.Now}] 제품정정 동기화 오류 : {_peEx.Message}");
+            }
+
             // new_erp: 생산예약(요청제품) 동기화 — 선택 생산일의 요청 부위+보관을 로컬에 반영(부위 버튼 일반색 대상).
             try
             {
@@ -1933,7 +1962,7 @@ namespace label_program
                 */
 
                 // 선택된 열의 2번째 칸(인덱스 1)의 값을 가져오기
-                string prod_id = e.Item.SubItems[1].Text;
+                string prod_id = e.Item.Name; // 바코드 키(SubItems[1]은 이제 가공번호 표시용)
 
                 prod_id_set = prod_id;
 
@@ -2062,11 +2091,13 @@ namespace label_program
             }
 
             string prod_id = "";
+            string proc_no_display = ""; // 가공번호(확인창 표시용 — 실제 삭제 키는 바코드 prod_id)
 
             if (listView1.SelectedItems.Count > 0)
             {
                 ListViewItem selected = listView1.SelectedItems[0];
-                prod_id = selected.SubItems[1].Text;
+                prod_id = selected.Name; // 바코드 키(SubItems[1]은 이제 가공번호 표시용)
+                proc_no_display = selected.SubItems[1].Text; // 가공번호
             }
             else
             {
@@ -2075,7 +2106,7 @@ namespace label_program
 
             string write_name = GlobalVariables.user_name;
 
-            using (CustomMessageBoxForm customMessageBox = new CustomMessageBoxForm(prod_id + "를 삭제하시겠습니까?"))
+            using (CustomMessageBoxForm customMessageBox = new CustomMessageBoxForm((proc_no_display != "" ? proc_no_display : prod_id) + "를 삭제하시겠습니까?"))
             {
                 customMessageBox.StartPosition = FormStartPosition.CenterScreen;
                 DialogResult result = customMessageBox.ShowDialog();
@@ -2277,7 +2308,7 @@ namespace label_program
 
                 ListViewItem selected = listView1.SelectedItems[0];
                 // 첫 번째 서브 아이템 (인덱스 0부터 시작)
-                string prod_id = selected.SubItems[1].Text;
+                string prod_id = selected.Name; // 바코드 키(SubItems[1]은 이제 가공번호 표시용)
 
                 try
                 {
@@ -2460,14 +2491,17 @@ namespace label_program
                     // new_erp: 로컬 식별자 = 바코드(subitem[1]). 레거시 mc_production prod_id 채번 제거 → 아래에서 prod_id_set = barcode.
                     string prod_id = "";
 
-                    // 바코드 순번(prod_num): 같은 생산일자·제품코드로 이미 발급된 라벨 수 + 1 (new_erp production_stock 기준)
+                    // 바코드 순번(prod_num): 같은 생산일자·제품코드로 발급된 라벨 수 + 1 (new_erp production_stock 기준).
+                    //   ※ delete_flag 는 세지 않는다(삭제된 행도 카운트) — uq_stock_barcode 유니크키가 (company_id, barcode) 로
+                    //     소프트삭제를 무시하므로, 삭제된 번호를 재사용하면 삭제행의 바코드와 충돌(Duplicate entry)한다.
+                    //     삭제분까지 세어 번호를 재사용하지 않으면 바코드가 항상 유일해진다.
                     string prod_num = "";
 
                     using (MySqlConnection sqlServerConnection = new MySqlConnection(ConnectionHelper.GetConnectionString("local")))
                     {
                         sqlServerConnection.Open();
 
-                        string query = "SELECT count(*) as cnt from production_stock where produced_date = @pd AND product_code = @pc AND delete_flag = 0";
+                        string query = "SELECT count(*) as cnt from production_stock where produced_date = @pd AND product_code = @pc";
 
                         MySqlCommand command = new MySqlCommand(query, sqlServerConnection);
                         command.Parameters.AddWithValue("@pd", NewErpRepository.ToIsoDate(om_date2));
@@ -2480,6 +2514,22 @@ namespace label_program
                         prod_num = incrementedNum.ToString("D4");
 
                     }
+
+                    // 가공번호(production_no) 채번 = PC번호 + 생산일(YYYYMMDD) + 그 날짜 발급순번(4자리, 0001부터).
+                    //   순번 = 같은 회사·생산일의 (삭제 안 된) 재고 수 + 1. DB production_no 컬럼에 저장.
+                    string production_no = "";
+                    using (MySqlConnection pnConn = new MySqlConnection(ConnectionHelper.GetConnectionString("local")))
+                    {
+                        pnConn.Open();
+                        // delete_flag 미포함(삭제분도 카운트) — 바코드 순번과 동일 정책으로 번호 재사용/충돌 방지.
+                        MySqlCommand pnCmd = new MySqlCommand(
+                            "SELECT count(*) as cnt from production_stock where company_id=@co AND produced_date=@pd", pnConn);
+                        pnCmd.Parameters.AddWithValue("@co", ErpApiClient.ResolveCompanyId(GlobalVariables.com_type));
+                        pnCmd.Parameters.AddWithValue("@pd", NewErpRepository.ToIsoDate(om_date2));
+                        long pnSeq = long.Parse(pnCmd.ExecuteScalar().ToString()) + 1;
+                        production_no = pc_no + om_date2 + pnSeq.ToString("D4");
+                    }
+
                     double.TryParse(textBox14.Text, out double prod_weight_old);
 
                     // prop_dweight를 빼고 prod_weight_old를 계산합니다.
@@ -2577,6 +2627,7 @@ namespace label_program
                                 ExpirationDate = NewErpRepository.ToIsoDate(prod_period), // 소비기한 만료일(제조일 + pe_day)
                                 CounterpartyCode = co_code, // 농가 거래처코드(바코드 co_code 원천) → counterparty_legacy_code
                                 CarcassNo = prod_dnum,      // 도체번호 → carcass_no
+                                ProductionNo = production_no, // 가공번호(PC번호+생산일+순번) → production_no
                                 BGradeFlag = _bGradeFlag, // 하자(B급) → b_grade_flag (레거시 prod_hajaflag)
                                 ProvisionalUnitCost = decimal.TryParse(prod_punitcost, out var _c) ? _c : (decimal?)null,
                                 AgeMonths = _agem > 0 ? _agem : (int?)null
@@ -3202,7 +3253,7 @@ namespace label_program
                 if (listView1.SelectedItems.Count > 0)
                 {
                     ListViewItem selected = listView1.SelectedItems[0];
-                    prod_id = selected.SubItems[1].Text;
+                    prod_id = selected.Name; // 바코드 키(SubItems[1]은 이제 가공번호 표시용)
                 }
                 else
                 {

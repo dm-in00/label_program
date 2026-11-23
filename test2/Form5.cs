@@ -42,12 +42,17 @@ namespace Label_program
                 // new_erp: 생산내역 — production_stock 스냅샷(레거시 컬럼명으로 alias). co_name은 counterparty_legacy_code(농가 거래처코드)로 표시.
                 string _co = ErpApiClient.ResolveCompanyId(GlobalVariables.com_type);
                 // trace_number(prod_inum)은 외부 입력이라 파라미터화(따옴표로 쿼리 깨짐/주입 방지).
-                string sql = "select barcode as prod_id, product_code as pro_code, product_name as pro_name, " +
-                    " counterparty_legacy_code as co_name, weight as prod_weight, trace_number as prod_inum, " +
-                    " barcode as prod_barcode, b_grade_flag as prod_hajaflag, '01' as cu_code from production_stock " +
-                    " WHERE company_id = @co and delete_flag = 0 and trace_number = @tn " +
-                    " and produced_date = @pd" +
-                    " order by id desc";
+                string sql = "select s.barcode as prod_id, s.product_code as pro_code, s.product_name as pro_name, " +
+                    // 농가명: production_stock 엔 없으므로 개체번호(trace)로 작업지시 상세에서 조회(과거 co_name=농가코드 버그 수정).
+                    " (select d.farmer_name from production_order_detail d where d.trace_number=s.trace_number limit 1) as co_name, " +
+                    " s.weight as prod_weight, s.trace_number as prod_inum, " +
+                    " s.barcode as prod_barcode, s.b_grade_flag as prod_hajaflag, '01' as cu_code, " +
+                    // 가공번호: 저장된 production_no 우선, 없으면 PC번호+생산일+그날 순번 계산(바코드 아님).
+                    " coalesce(nullif(s.production_no,''), concat((select pc_no from main_setting limit 1), date_format(s.produced_date,'%Y%m%d'), lpad((select count(*) from production_stock x where x.company_id=s.company_id and x.produced_date=s.produced_date and x.delete_flag=0 and x.id<=s.id),4,'0'))) as proc_no " +
+                    " from production_stock s " +
+                    " WHERE s.company_id = @co and s.delete_flag = 0 and s.trace_number = @tn " +
+                    " and s.produced_date = @pd" +
+                    " order by s.id desc";
 
                 MySqlCommand cmd2 = new MySqlCommand(sql, conn2);
                 cmd2.Parameters.AddWithValue("@co", _co);
@@ -64,7 +69,7 @@ namespace Label_program
 
                     lvi.Text = (i + 1).ToString();
 
-                    lvi.SubItems.Add(ds.Tables[0].Rows[i]["prod_id"].ToString());
+                    lvi.SubItems.Add(ds.Tables[0].Rows[i]["proc_no"].ToString()); // 가공번호(바코드 아님)
 
 
                     lvi.SubItems.Add(ds.Tables[0].Rows[i]["pro_code"].ToString());

@@ -108,7 +108,8 @@ namespace label_program
                 provisionalUnitCost = req.ProvisionalUnitCost, // prod_punitcost(제품마스터 유래, 임시)
                 ageMonths = req.AgeMonths,                      // prod_age
                 counterpartyCode = req.CounterpartyCode,        // co_code(농가 거래처코드)
-                carcassNo = req.CarcassNo                        // prod_dnum(도체번호)
+                carcassNo = req.CarcassNo,                       // prod_dnum(도체번호)
+                productionNo = req.ProductionNo                  // 가공번호(PC번호+생산일+순번) → production_no·source_item_id verbatim
             };
             var text = await PostAsync("/produce/label-device/issue", body);
             return JsonSerializer.Deserialize<IssueResultDto>(text, JsonOpts);
@@ -134,6 +135,30 @@ namespace label_program
             var text = await PostAsync("/produce/label-device/weight-edits", body);
             var parsed = JsonSerializer.Deserialize<WeightEditsResponse>(text, JsonOpts);
             return parsed?.WeightEdits ?? new List<WeightEditDto>();
+        }
+
+        /// <summary>
+        /// 제품정정 동기화 — 새 ERP(생산현황)에서 '제품오발급 정정 대기'(barcode_reissue_pending=true)로 표시한 건의
+        /// (가공번호, 현재바코드, 정정제품코드, 제품명/등급/부위)을 받는다. 라벨 PC 가 가공번호로 로컬 재고를 찾아
+        /// 제품코드/바코드를 바꾸고 재생성한 바코드를 UpdateBarcodeAsync 로 되돌려 보낸다(중량수정 동기화와 동일 패턴).
+        /// </summary>
+        public static async Task<List<ProductEditDto>> SyncProductEditsAsync(string comType, string producedDate)
+        {
+            var body = new { apiKey = ApiKey, companyId = ResolveCompanyId(comType), producedDate };
+            var text = await PostAsync("/produce/label-device/product-edits", body);
+            var parsed = JsonSerializer.Deserialize<ProductEditsResponse>(text, JsonOpts);
+            return parsed?.ProductEdits ?? new List<ProductEditDto>();
+        }
+
+        /// <summary>
+        /// 재생성 바코드 되돌림 — 옛 바코드로 production_stock/production_label 의 barcode 를 새 바코드로 바꾸고
+        /// barcode_reissue_pending=false 로 정정완료 처리(제품정정 전용). 발급/삭제와 같은 fire-and-forget:
+        /// 실패해도 로그만 남기고 다음 건으로 진행한다(재전송은 다음 동기화 때 pending 재조회로 커버).
+        /// </summary>
+        public static async Task UpdateBarcodeAsync(string comType, string oldBarcode, string newBarcode)
+        {
+            var body = new { apiKey = ApiKey, companyId = ResolveCompanyId(comType), barcode = oldBarcode, newBarcode };
+            await PostAsync("/produce/label-device/update-barcode", body);
         }
 
         /// <summary>품목보고번호 동기화 — (제품코드,가공장)별 보고번호. 발급 시 조회 원천.</summary>
@@ -245,6 +270,7 @@ namespace label_program
         public int? AgeMonths { get; set; }            // prod_age(월령)
         public string CounterpartyCode { get; set; }   // co_code(농가 거래처코드) → counterparty_legacy_code
         public string CarcassNo { get; set; }          // prod_dnum(도체번호) → carcass_no
+        public string ProductionNo { get; set; }       // 가공번호 = PC번호+생산일(YYYYMMDD)+그날 발급순번(4자리) → production_no
     }
 
     // ── 응답 DTO (camelCase JSON ↔ PascalCase, PropertyNameCaseInsensitive) ──
@@ -314,6 +340,21 @@ namespace label_program
         public string ProducedDate { get; set; } // "yyyy-MM-dd"
     }
 
+    internal class ProductEditsResponse
+    {
+        public bool Success { get; set; }
+        public List<ProductEditDto> ProductEdits { get; set; } = new List<ProductEditDto>();
+    }
+    internal class ProductEditDto
+    {
+        public string ProductionNo { get; set; }    // 가공번호 — 로컬 재고 조회 키(불변)
+        public string Barcode { get; set; }          // 현재(옛) 바코드 — 되돌림 매칭 키
+        public string NewProductCode { get; set; }   // 정정된 제품코드(새 바코드 재생성 원천)
+        public string ProductName { get; set; }      // 정정 제품명(라벨 표기)
+        public string GradeLabel { get; set; }       // 정정 등급 라벨
+        public string PartName { get; set; }         // 정정 부위명
+    }
+
     internal class ReportNumbersResponse
     {
         public bool Success { get; set; }
@@ -369,6 +410,7 @@ namespace label_program
     {
         public string ProductTypeCode { get; set; }   // pro_code
         public string Name { get; set; }               // pro_name
+        public string PrimaryLabelProductName { get; set; } // 라벨 표기용 짧은 제품명(버튼 표시). 없으면 Name 폴백
         public string PartCode { get; set; }           // 부위코드(기본생산 스펙 대조용)
         public string PartName { get; set; }
         public string GradeCode { get; set; }

@@ -67,11 +67,41 @@ namespace label_program
             repo.SyncProductsAsync().GetAwaiter().GetResult();
             repo.SyncReportNumbersAsync().GetAwaiter().GetResult();
             repo.SyncEcoCertificationsAsync().GetAwaiter().GetResult();
-            repo.SyncWorkOrdersAsync(productionDate).GetAwaiter().GetResult();
+            // 설정 지점(main_setting.part = branch_id: 1 영천 / 2 청주)만 작업지시를 받아온다 — 전 지점 수신 방지.
+            //   part 가 없거나 0 이면 null(전 지점). 서버 피드가 branchId 로 필터함.
+            int? branchId = repo.ReadSettingBranchId();
+            repo.SyncWorkOrdersAsync(productionDate, branchId).GetAwaiter().GetResult();
             // 기본생산 스펙은 부가기능(부위 버튼 회색). 실패(엔드포인트 미배포 404 등)해도 위 필수 동기화·앱 실행을
             //   막지 않도록 맨 뒤 + 개별 격리. 원인은 log.txt 로 남긴다.
             try { repo.SyncBasicPartsAsync().GetAwaiter().GetResult(); }
             catch (Exception ex) { RepoLog($"SyncBasicParts 실패(무시): {ex.Message}"); }
+        }
+
+        /// <summary>설정 지점을 서버 branch_id 로 해석. 라벨 설정 part(작업장 코드)와 서버 branch_id 는 체계가 달라
+        /// (part "3"=영천, "1"=청주) 직접 쓰면 안 됨 — part→지점명→branch 마스터 id 로 매핑. 매핑 실패 시 null(전 지점).</summary>
+        private int? ReadSettingBranchId()
+        {
+            try
+            {
+                string part = null;
+                using (var db = Open())
+                using (var cmd = new MySqlCommand("SELECT part FROM main_setting LIMIT 1", db))
+                {
+                    var v = cmd.ExecuteScalar();
+                    part = (v == null || v == DBNull.Value) ? null : Convert.ToString(v).Trim();
+                }
+                string branchName = part == "3" ? "영천" : (part == "1" ? "청주" : null);
+                if (branchName == null) return null;
+                using (var db = Open())
+                using (var cmd = new MySqlCommand("SELECT id FROM branch WHERE company_id=@co AND name=@nm LIMIT 1", db))
+                {
+                    cmd.Parameters.AddWithValue("@co", ErpApiClient.ResolveCompanyId(_comType));
+                    cmd.Parameters.AddWithValue("@nm", branchName);
+                    var v = cmd.ExecuteScalar();
+                    return (v == null || v == DBNull.Value) ? (int?)null : Convert.ToInt32(v);
+                }
+            }
+            catch { return null; }
         }
 
         /// <summary>부가 동기화 실패 등을 실행폴더 log.txt 에 남긴다(원인 파악용).</summary>
@@ -107,6 +137,9 @@ namespace label_program
                     // 기존 PC 보강 — CREATE TABLE IF NOT EXISTS 는 기존 테이블에 새 컬럼을 못 넣으므로 개별 보강.
                     //   MySQL 은 ADD COLUMN IF NOT EXISTS 미지원 → information_schema 로 존재확인 후 ALTER.
                     EnsureColumn(db, "product_type", "part_type", "VARCHAR(20) NULL"); // 정육/부산물 구분(byproduct/meat/...)
+                    EnsureColumn(db, "product_type", "part_name", "VARCHAR(100) NULL"); // 부위명(product_part.part_name) — 라벨/재고 보강용
+                    // 중량은 DB에서 소수점 2자리만 저장(라벨 2자리 표기). 기존 DECIMAL(10,4) 테이블은 MODIFY 로 한 번 교정(반올림).
+                    EnsureColumnScale(db, "production_stock", "weight", 2, "DECIMAL(10,2) NOT NULL DEFAULT 0");
                 }
                 RepoLog("로컬 미러 스키마 보장 완료");
             }
@@ -127,11 +160,35 @@ namespace label_program
             }
         }
 
+        /// <summary>DECIMAL 컬럼의 소수자릿수(scale)가 기대와 다르면 MODIFY 로 교정. 같으면 no-op(매 부팅 테이블 재빌드 방지).</summary>
+        private static void EnsureColumnScale(MySqlConnection db, string table, string column, int expectedScale, string ddlType)
+        {
+            using (var chk = new MySqlCommand(
+                "SELECT NUMERIC_SCALE FROM information_schema.COLUMNS WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME=@t AND COLUMN_NAME=@c", db))
+            {
+                chk.Parameters.AddWithValue("@t", table);
+                chk.Parameters.AddWithValue("@c", column);
+                var scale = chk.ExecuteScalar();
+                if (scale == null || scale == DBNull.Value) return; // 컬럼 없음 → CREATE 가 처리
+                if (Convert.ToInt32(scale) != expectedScale)
+                    using (var alt = new MySqlCommand($"ALTER TABLE {table} MODIFY COLUMN {column} {ddlType}", db))
+                        alt.ExecuteNonQuery();
+            }
+        }
+
         /// <summary>날짜 변경 시 중량수정 동기화 — 선택 생산일의 중량 보정건을 새 ERP에서 받아 로컬 반영.</summary>
         public static int RunWeightEditSync(string localConn, string comType, string producedDate)
         {
             var repo = new NewErpRepository(localConn, comType);
             return repo.SyncWeightEditsAsync(producedDate).GetAwaiter().GetResult();
+        }
+
+        /// <summary>날짜 변경 시 제품정정 동기화 — 선택 생산일의 '제품오발급 정정 대기'건을 받아 가공번호로 로컬 재고를
+        /// 찾아 제품코드/바코드를 재생성하고 새 바코드를 새 ERP 로 되돌려 보낸다(물리 라벨은 작업자가 수동 재출력).</summary>
+        public static int RunProductEditSync(string localConn, string comType, string producedDate)
+        {
+            var repo = new NewErpRepository(localConn, comType);
+            return repo.SyncProductEditsAsync(producedDate).GetAwaiter().GetResult();
         }
 
         /// <summary>날짜 변경 시 생산예약 동기화 — 선택 생산일의 요청제품(부위+보관)을 로컬에 반영(부위 버튼 색 판정용).</summary>
@@ -164,6 +221,138 @@ namespace label_program
                     Exec(db, "UPDATE production_label SET weight=@wt WHERE company_id=@co AND barcode=@bc",
                         p => { p("@wt", w.WeightKg); p("@co", co); p("@bc", w.Barcode); });
                     updated++;
+                }
+            }
+            return updated;
+        }
+
+        /// <summary>
+        /// 제품정정 동기화 — 새 ERP(생산현황)에서 '제품오발급 정정 대기'로 표시한 건을 받아, 가공번호(production_no)로
+        /// 로컬 production_stock 행을 찾아 제품코드를 정정하고 바코드를 재생성한 뒤 재생성 바코드를 새 ERP 로 되돌려 보낸다.
+        ///
+        /// 바코드 재생성은 Form1 발급식을 그대로 복제한다:
+        ///   barcode = pc_no + "0" + om_date(yyMMdd) + co_code2 + 새제품코드 + prod_weight2 + prod_num + flag
+        ///   · pc_no      = main_setting.pc_no
+        ///   · co_code2   = 재고행 counterparty_legacy_code (길이 4면 "0000000" 접두, 아니면 그대로)
+        ///   · prod_weight2 = ((int)Math.Floor(weight*10)).ToString("D4") + "0"
+        ///   · prod_num   = (produced_date, 새제품코드) 재고 수(삭제포함) + 1, "D4"
+        ///   · flag       = com_type=="2" ? "1" : "0"
+        /// 가공번호(production_no)는 절대 바꾸지 않는다 — 제품코드/바코드만 변경.
+        /// 바코드 이미지(PNG)는 선생성하지 않는다: 재출력 경로(Form1)에 `if(!File.Exists) GenerateBarcode(barcode)` 지연생성
+        /// 가드가 있어 작업자가 수동 재출력할 때 지연 생성된다(zxing 코드 중복 회피).
+        /// </summary>
+        public async Task<int> SyncProductEditsAsync(string producedDate)
+        {
+            var list = await ErpApiClient.SyncProductEditsAsync(_comType, ToIsoDate(producedDate));
+            var co = ErpApiClient.ResolveCompanyId(_comType);
+            string flag = (_comType == "2") ? "1" : "0";
+            int updated = 0;
+
+            // pc_no 는 PC당 1개(main_setting) — 루프 밖에서 한 번만 읽는다.
+            string pcNo = "";
+            using (var db = Open())
+            using (var cmd = new MySqlCommand("SELECT pc_no FROM main_setting LIMIT 1", db))
+            {
+                var v = cmd.ExecuteScalar();
+                pcNo = (v == null || v == DBNull.Value) ? "" : Convert.ToString(v).Trim();
+            }
+
+            using (var db = Open())
+            {
+                foreach (var e in list)
+                {
+                    if (string.IsNullOrEmpty(e.Barcode) || string.IsNullOrEmpty(e.NewProductCode)) continue;
+
+                    // 건별 격리 — 한 건의 DB 오류(예: uq_stock_barcode 충돌: 같은 배치 내 (생산일,새제품코드) 중복 정정으로
+                    //   prod_num 이 같아질 때)가 나머지 정정을 통째로 중단시키지 않도록 건별 try/catch. 실패건은 다음 동기화 때
+                    //   서버가 여전히 pending 으로 재조회하므로 재처리된다(멱등 재시도).
+                    try
+                    {
+                    // a. 가공번호로 로컬 재고행 조회(회사격리·미삭제). 없으면 타 PC 발급분 → 건너뜀(로그).
+                    long rowId = 0; string coCode = null; decimal weight = 0m; string producedIso = null;
+                    using (var cmd = new MySqlCommand(
+                        @"SELECT id, counterparty_legacy_code, weight, DATE_FORMAT(produced_date,'%Y-%m-%d')
+                          FROM production_stock WHERE company_id=@co AND production_no=@pno AND delete_flag=0 LIMIT 1", db))
+                    {
+                        cmd.Parameters.AddWithValue("@co", co);
+                        cmd.Parameters.AddWithValue("@pno", e.ProductionNo ?? "");
+                        using (var r = cmd.ExecuteReader())
+                        {
+                            if (r.Read())
+                            {
+                                rowId = r.GetInt64(0);
+                                coCode = r.IsDBNull(1) ? "" : r.GetString(1);
+                                weight = r.IsDBNull(2) ? 0m : r.GetDecimal(2);
+                                producedIso = r.IsDBNull(3) ? null : r.GetString(3);
+                            }
+                        }
+                    }
+                    if (rowId == 0)
+                    {
+                        RepoLog($"제품정정 로컬 재고 없음(건너뜀): productionNo={e.ProductionNo} barcode={e.Barcode}");
+                        continue;
+                    }
+
+                    // b. 새 바코드 재생성 — Form1 발급식 복제. 가공번호(production_no)는 불변.
+                    string omDate = string.IsNullOrEmpty(producedIso)
+                        ? "" : DateTime.Parse(producedIso).ToString("yyMMdd");
+                    string coCode2 = (coCode != null && coCode.Length == 4) ? ("0000000" + coCode) : (coCode ?? "");
+                    int weightResult = (int)Math.Floor((double)weight * 10);
+                    string prodWeight2 = weightResult.ToString("D4") + "0";
+
+                    // prod_num = (produced_date, 새 제품코드) 재고 수(삭제 포함) + 1 — Form1 발급 순번과 동일 정책.
+                    string prodNum = "";
+                    using (var cnt = new MySqlCommand(
+                        "SELECT count(*) FROM production_stock WHERE produced_date=@pd AND product_code=@pc", db))
+                    {
+                        cnt.Parameters.AddWithValue("@pd", (object)producedIso ?? DBNull.Value);
+                        cnt.Parameters.AddWithValue("@pc", e.NewProductCode);
+                        long seq = Convert.ToInt64(cnt.ExecuteScalar()) + 1;
+                        prodNum = seq.ToString("D4");
+                    }
+
+                    string newBarcode = pcNo + "0" + omDate + coCode2 + e.NewProductCode + prodWeight2 + prodNum + flag;
+                    string oldBarcode = e.Barcode;
+
+                    // c. 로컬 반영 — 제품코드/바코드/제품명·등급·부위 + 발급식 보강(새 제품코드로 product_type 재유도).
+                    //    발급(IssueLabelAsync) 과 동일한 product_type 조인으로 등급/보관/월령 등 파생필드를 갱신한다.
+                    //    (정정은 '다른 제품'으로의 교체라 COALESCE 가 아닌 무조건 덮어쓰기 — pt 값이 없으면 NULL 로 비운다.)
+                    Exec(db, @"UPDATE production_stock s
+                        LEFT JOIN product_type pt ON pt.company_id=s.company_id AND pt.product_type_code=@npc
+                        SET s.product_code     = @npc,
+                            s.barcode          = @nbc,
+                            s.product_name     = @pname,
+                            s.grade_label      = @glabel,
+                            s.part_name        = @pname2,
+                            s.grade_code       = pt.grade_code,
+                            s.livestock_type   = pt.livestock_type,
+                            s.livestock_kind   = pt.livestock_kind,
+                            s.age_month_from   = pt.age_month_from,
+                            s.age_month_to     = pt.age_month_to,
+                            s.storage_type     = pt.storage_type,
+                            s.updated_at       = NOW()
+                        WHERE s.id=@id AND s.company_id=@co",
+                        p => { p("@npc", e.NewProductCode); p("@nbc", newBarcode);
+                               p("@pname", (object)e.ProductName ?? DBNull.Value);
+                               p("@glabel", (object)e.GradeLabel ?? DBNull.Value);
+                               p("@pname2", (object)e.PartName ?? DBNull.Value);
+                               p("@id", rowId); p("@co", co); });
+                    Exec(db, @"UPDATE production_label SET product_code=@npc, barcode=@nbc
+                        WHERE company_id=@co AND barcode=@obc",
+                        p => { p("@npc", e.NewProductCode); p("@nbc", newBarcode); p("@co", co); p("@obc", oldBarcode); });
+
+                    // d. 재생성 바코드 되돌림(+ pending 해제). fire-and-forget: 실패해도 로그만, 다음 건 진행.
+                    try { await ErpApiClient.UpdateBarcodeAsync(_comType, oldBarcode, newBarcode); }
+                    catch (ErpApiException _ex) { RepoLog($"제품정정 바코드 되돌림 실패: productionNo={e.ProductionNo} old={oldBarcode} new={newBarcode} status={_ex.StatusCode} body={_ex.ResponseBody}"); }
+                    catch (Exception _ex2) { RepoLog($"제품정정 바코드 되돌림 실패(기타): productionNo={e.ProductionNo} {_ex2.Message}"); }
+
+                    updated++;
+                    }
+                    catch (Exception _peEx)
+                    {
+                        // 이 건만 실패 로그 후 다음 정정으로 진행(배치 중단 방지). 다음 동기화에서 재시도됨.
+                        RepoLog($"제품정정 처리 실패(건너뜀): productionNo={e.ProductionNo} barcode={e.Barcode} newProductCode={e.NewProductCode} {_peEx.Message}");
+                    }
                 }
             }
             return updated;
@@ -476,18 +665,19 @@ namespace label_program
                 foreach (var pr in list)
                 {
                     Exec(db, @"INSERT INTO product_type
-                        (id, company_id, product_type_code, name, part_code, grade_code, grade_label, storage_type,
+                        (id, company_id, product_type_code, name, primary_label_product_name, part_code, part_name, grade_code, grade_label, storage_type,
                          livestock_type, livestock_kind, sort_order, is_active, tax_type, latest_unit_cost,
                          production_quantity, deduction_weight_kg, shelf_life_days, part_type)
-                        VALUES (@id,@co,@code,@nm,@partcode,@gc,@gl,@st,@lt,@lk,@so,1,'',@uc,@pq,@dw,@sld,@pt)
-                        ON DUPLICATE KEY UPDATE name=@nm, part_code=@partcode, grade_code=@gc, grade_label=@gl, storage_type=@st,
+                        VALUES (@id,@co,@code,@nm,@plname,@partcode,@partname,@gc,@gl,@st,@lt,@lk,@so,1,'',@uc,@pq,@dw,@sld,@pt)
+                        ON DUPLICATE KEY UPDATE name=@nm, primary_label_product_name=@plname, part_code=@partcode, part_name=@partname, grade_code=@gc, grade_label=@gl, storage_type=@st,
                          livestock_type=@lt, livestock_kind=@lk, sort_order=@so, latest_unit_cost=@uc,
                          production_quantity=@pq, deduction_weight_kg=@dw, shelf_life_days=@sld, part_type=@pt, updated_at=NOW()",
                         p => {
                             // ProductDto 엔 id 가 없으니 code 기반 임시 id(음수 해시) — ERP id 는 발급 시 미사용.
                             p("@id", -Math.Abs((_comType + ":" + pr.ProductTypeCode).GetHashCode()));
                             p("@co", ErpApiClient.ResolveCompanyId(_comType)); p("@code", pr.ProductTypeCode);
-                            p("@nm", pr.Name); p("@partcode", (object)pr.PartCode ?? DBNull.Value);
+                            p("@nm", pr.Name); p("@plname", (object)pr.PrimaryLabelProductName ?? DBNull.Value); p("@partcode", (object)pr.PartCode ?? DBNull.Value);
+                            p("@partname", (object)pr.PartName ?? DBNull.Value); // 부위명(product_part.part_name) — 라벨 성별/부위칸·production_stock.part_name 보강용
                             p("@gc", pr.GradeCode); p("@gl", pr.GradeLabel); p("@st", pr.StorageType);
                             p("@lt", pr.LivestockType); p("@lk", pr.LivestockKind); p("@so", (object)pr.SortOrder ?? 0);
                             p("@uc", (object)pr.LatestUnitCost ?? DBNull.Value);
@@ -515,20 +705,46 @@ namespace label_program
             using (var tx = db.BeginTransaction())
             {
                 localStockId = ExecReturnId(db, tx, @"INSERT INTO production_stock
-                    (company_id, source_domain, raw_meat_record_id, production_group, processor_company_id,
+                    (company_id, source_domain, source_item_id, raw_meat_record_id, trace_number, production_no, production_group, processor_company_id,
                      product_code, barcode, weight, produced_date, plant_id, branch_id, quantity, current_status,
                      shelf_life_days_snapshot, expires_at, product_report_code_snapshot, age_months,
-                     counterparty_legacy_code, carcass_no, sync_status)
-                    VALUES (@co,'production-label',@rm,@pg,@pc,@prc,@bc,@wt,@pd,@pl,@br,1,'in_stock',@sld,@exp,@rpt,@age,@cpc,@cno,'pending')",
+                     counterparty_legacy_code, carcass_no, b_grade_flag, byproduct_flag, memo, sync_status)
+                    VALUES (@co,'production-label',@pno,@rm,
+                     (select trace_number from production_order_detail where id=@rm limit 1),@pno,@pg,@pc,@prc,@bc,@wt,@pd,@pl,
+                     (select branch_id from plant where id=@pl limit 1),1,'in_stock',@sld,@exp,@rpt,@age,@cpc,@cno,@bg,@bf,'production label issue','pending')",
                     p => {
                         p("@co", ErpApiClient.ResolveCompanyId(req.ComType)); p("@rm", req.RawMeatRecordId);
+                        p("@pno", (object)req.ProductionNo ?? DBNull.Value); // 가공번호
                         p("@pg", "자체생산"); p("@pc", (object)req.ProcessorCompanyId ?? DBNull.Value);
                         p("@prc", req.ProductCode); p("@bc", req.Barcode); p("@wt", req.WeightKg);
-                        p("@pd", req.ProducedDate); p("@pl", req.PlantId); p("@br", DBNull.Value);
+                        p("@pd", req.ProducedDate); p("@pl", req.PlantId); // branch_id 는 plant 에서 조회(위 서브쿼리)
                         p("@sld", (object)req.ShelfLifeDays ?? DBNull.Value); p("@exp", (object)req.ExpirationDate ?? DBNull.Value);
                         p("@rpt", (object)req.ProductReportCode ?? DBNull.Value); p("@age", (object)req.AgeMonths ?? DBNull.Value);
                         p("@cpc", (object)req.CounterpartyCode ?? DBNull.Value); p("@cno", (object)req.CarcassNo ?? DBNull.Value);
+                        p("@bg", (req.BGradeFlag == true) ? 1 : 0);   // B급(하자) 플래그 — ERP 와 동일하게 로컬에도 기록
+                        p("@bf", (req.ByproductFlag == true) ? 1 : 0); // 부산물 플래그
                     });
+                // ERP 발급과 동일하게 로컬 행도 마스터에서 보강 — 제품마스터(product_type)·작업지시 상세(production_order_detail).
+                //   레거시/신규ERP 처럼 품목명·등급·보관·월령·육질등급 등 NULL 칼럼을 채운다(라벨/목록 완전성).
+                Exec(db, @"UPDATE production_stock s
+                    LEFT JOIN product_type pt ON pt.company_id=s.company_id AND pt.product_type_code=s.product_code
+                    LEFT JOIN production_order_detail d ON d.id=s.raw_meat_record_id
+                    SET s.product_name     = COALESCE(s.product_name, pt.name),
+                        s.grade_code       = COALESCE(s.grade_code, pt.grade_code),
+                        s.grade_label      = COALESCE(s.grade_label, pt.grade_label),
+                        s.livestock_type   = COALESCE(s.livestock_type, pt.livestock_type),
+                        s.livestock_kind   = COALESCE(s.livestock_kind, pt.livestock_kind),
+                        s.age_month_from   = COALESCE(s.age_month_from, pt.age_month_from),
+                        s.age_month_to     = COALESCE(s.age_month_to, pt.age_month_to),
+                        s.storage_type     = COALESCE(s.storage_type, pt.storage_type),
+                        s.part_name        = COALESCE(s.part_name, pt.part_name),
+                        s.yield_grade      = COALESCE(s.yield_grade, d.yield_grade),
+                        s.maturity_grade   = COALESCE(s.maturity_grade, d.maturity),
+                        s.meat_color_grade = COALESCE(s.meat_color_grade, d.meat_color),
+                        s.texture_grade    = COALESCE(s.texture_grade, d.texture),
+                        s.carcass_number   = COALESCE(s.carcass_number, d.carcass_number)
+                    WHERE s.id=@id",
+                    p => { p("@id", localStockId); }, tx);
                 localLabelId = ExecReturnId(db, tx, @"INSERT INTO production_label
                     (company_id, stock_item_id, raw_meat_record_id, production_group, processor_company_id,
                      product_code, barcode, weight, produced_date, issued_by, issued_at, sync_status)

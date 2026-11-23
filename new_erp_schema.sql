@@ -119,6 +119,7 @@ CREATE TABLE IF NOT EXISTS product_type (
   ad_copy                        TEXT          NULL,
   part_id                        BIGINT        NULL,
   part_code                      VARCHAR(3)    NULL,
+  part_name                      VARCHAR(100)  NULL,  -- 로컬 전용: 부위명(product_part.part_name, products sync) — 라벨 성별/부위칸·재고 보강용
   shelf_life_period_code         VARCHAR(30)   NULL,  -- 유통기한 기간 마스터 참조코드(레거시 pe_code)
   latest_unit_cost               DECIMAL(14,2) NULL,  -- 로컬 전용: 발급 임시원가 원천(products sync)
   production_quantity            INT           NULL,  -- 로컬 전용: 생산제한수량(레거시 prop_qty, products sync denormalized)
@@ -308,7 +309,7 @@ CREATE TABLE IF NOT EXISTS production_stock (
   production_category_code        VARCHAR(20)   NULL,
   counterparty_legacy_code        VARCHAR(50)   NULL,
   quantity                        INT           NOT NULL DEFAULT 0,
-  weight                          DECIMAL(10,4) NOT NULL DEFAULT 0,
+  weight                          DECIMAL(10,2) NOT NULL DEFAULT 0,  -- 중량: 소수점 2자리 고정(라벨 표기 2자리)
   delete_flag                     INT           NOT NULL DEFAULT 0,
   slaughter_house_legacy_code     VARCHAR(50)   NULL,
   plant_legacy_code               VARCHAR(50)   NULL,

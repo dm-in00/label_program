@@ -181,8 +181,10 @@ namespace label_program
                     sql += $" CASE o.work_method WHEN '자체생산' THEN '1' WHEN '냉동변환' THEN '2' WHEN '제품변환' THEN '3' ELSE '1' END AS os_conversion, ";
                     sql += $" DATE_FORMAT(o.production_date,'%Y%m%d') AS os_expiration_date, ";  // 변환일 표시(=생산일)
                     sql += $" d.trace_number AS os_inum, d.id AS om_code, '1' AS os_no, ";
-                    sql += $" o.buyer_code AS co_code, d.farmer_name AS co_name, "; // 농가명=farmer_name (buyer_name 은 비어있음)
-                    sql += $" d.product_name AS md_name, d.grade AS pc_name, ";
+                    // 농가코드 = buyer_code 우선, 없으면 counterparty_company_id(농가 거래처코드 97000-xxx). buyer_code 가 빈 건이 많아 폴백 필수.
+                    //   농가명 = farmer_name(거래처명 비정규화, 대부분 채워짐).
+                    sql += $" COALESCE(NULLIF(o.buyer_code,''), d.counterparty_company_id) AS co_code, d.farmer_name AS co_name, ";
+                    sql += $" d.product_name AS md_name, d.gender AS gender, d.grade AS pc_name, d.marbling AS marbling, ";
                     sql += $" d.cold_weight AS os_coldweight, d.carcass_number AS os_dnum, ";
                     sql += $" CASE WHEN d.is_eco_friendly=1 THEN '2' ELSE '1' END AS os_eco_type, ";
                     sql += $" '' AS md_code, d.grade AS pc_code, "; // pc_code=등급 → 제품버튼 필터(부위는 화면 버튼으로 선택)
@@ -263,8 +265,27 @@ namespace label_program
                         lvi.SubItems.Add(ds.Tables[0].Rows[i]["os_no"].ToString());
                         lvi.SubItems.Add(ds.Tables[0].Rows[i]["co_code"].ToString());
                         lvi.SubItems.Add(ds.Tables[0].Rows[i]["co_name"].ToString());
-                        lvi.SubItems.Add(ds.Tables[0].Rows[i]["md_name"].ToString());
-                        lvi.SubItems.Add(ds.Tables[0].Rows[i]["pc_name"].ToString());
+                        // 축종명 = 성별 라벨(거세/암소/비거세)만 표시 — 지금은 한우뿐이라 종 접두어 불필요.
+                        //   gender 값(거/암/비거세 등)을 라벨로. 순서 주의: "비거세"가 "거"를 포함하므로 암→비거→거 순.
+                        string _gd = ds.Tables[0].Rows[i]["gender"].ToString().Trim();
+                        string _genderLabel = _gd.Contains("암") ? "암소"
+                            : (_gd.Contains("비거") ? "비거세"
+                            : (_gd.Contains("거") ? "거세" : _gd));
+                        lvi.SubItems.Add(_genderLabel);
+                        // 등급은 육질등급만 표시 — 서버 grade 는 "1++B"(육질+육량). 끝 육량등급(A/B/C)을 떼고,
+                        //   1++ 는 마블링(marbling 7/8/9)을 붙여 "1++(9)" 형태로(제품 등급표기와 동일). 그 외는 육질 그대로.
+                        string _pcName = ds.Tables[0].Rows[i]["pc_name"].ToString().Trim();
+                        if (_pcName.Length > 1)
+                        {
+                            char _l = char.ToUpper(_pcName[_pcName.Length - 1]);
+                            if (_l == 'A' || _l == 'B' || _l == 'C') _pcName = _pcName.Substring(0, _pcName.Length - 1);
+                        }
+                        if (_pcName == "1++")
+                        {
+                            string _mb = ds.Tables[0].Rows[i]["marbling"].ToString().Trim();
+                            if (_mb == "7" || _mb == "8" || _mb == "9") _pcName = "1++(" + _mb + ")";
+                        }
+                        lvi.SubItems.Add(_pcName);
                         lvi.SubItems.Add("1");
                         lvi.SubItems.Add(ds.Tables[0].Rows[i]["os_coldweight"].ToString());
                         lvi.SubItems.Add(ds.Tables[0].Rows[i]["os_dnum"].ToString());
@@ -281,7 +302,8 @@ namespace label_program
                         lvi.Tag = new ProductData
                         {
                             CustomProperty1 = ds.Tables[0].Rows[i]["md_code"].ToString(),
-                            CustomProperty2 = ds.Tables[0].Rows[i]["pc_code"].ToString(),
+                            // 제품필터 등급키 = 표시와 동일한 형식화 등급(_pcName: 1++는 "1++(9)", 그 외 육질). 마블링별 정확일치용.
+                            CustomProperty2 = _pcName,
                             CustomProperty3 = ds.Tables[0].Rows[i]["branch_id"].ToString(), // 도체 지점(branch_id)
                         };
 

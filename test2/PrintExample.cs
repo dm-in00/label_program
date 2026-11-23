@@ -405,7 +405,9 @@ public class PrintExample : Form
                             label.BorderStyle = BorderStyle.None;
                             label.BackColor = Color.Transparent;
 
-                            // 이미지를 읽어옴
+                            // 이미지를 읽어옴 — 바코드 이미지 없으면 건너뜀(크래시 방지).
+                            if (System.IO.File.Exists(imagePath))
+                            {
                             Image image = Image.FromFile(imagePath);
 
                             image.RotateFlip(RotateFlipType.Rotate270FlipNone);
@@ -423,7 +425,7 @@ public class PrintExample : Form
 
                             // 바코드 텍스트를 출력할 위치 설정
                             PointF textLocation = new PointF(label.Left + 35, label.Top + image.Height);
-                            
+
                             using (Font boldFont = new Font("굴림", 9, FontStyle.Bold))
                             {
                                 GraphicsState state = e.Graphics.Save();
@@ -432,12 +434,15 @@ public class PrintExample : Form
                                 e.Graphics.DrawString(prod_barcode, boldFont, Brushes.Black, 0, 0);
                                 e.Graphics.Restore(state);
                             }
+                            }
                             
                         }
                         else if (reader["label_no"].ToString() == "37")
                         {
 
-                            // 이미지를 읽어옴
+                            // 이미지를 읽어옴 — 바코드 이미지 없으면 건너뜀(크래시 방지).
+                            if (System.IO.File.Exists(imagePath))
+                            {
                             Image image = Image.FromFile(imagePath);
 
                             // 출력할 이미지의 크기 설정
@@ -454,6 +459,7 @@ public class PrintExample : Form
                             Font boldFont = new Font("굴림", 9, FontStyle.Bold);
                             e.Graphics.DrawString(prod_barcode, boldFont, Brushes.Black, textLocation);
                             boldFont.Dispose();
+                            }
 
 
                         }
@@ -474,18 +480,16 @@ public class PrintExample : Form
 
                             }
 
-                            // 이미지를 읽어옴
-                            Image image = Image.FromFile(imagePath2);
+                            // 이미지를 읽어옴 — 개체번호가 비었거나 이미지 미생성이면 건너뜀(FileNotFound 크래시 방지).
+                            if (System.IO.File.Exists(imagePath2))
+                            {
+                                Image image = Image.FromFile(imagePath2);
 
-                            // 출력할 이미지의 크기 설정
-                            int desiredWidth = 120; // 원하는 너비
-                            int desiredHeight = 20; // 원하는 높이
-
-                            // 이미지를 출력할 위치를 지정합니다.
-                            Point location2 = new Point(label.Left, label.Top);
-
-                            // 이미지를 출력합니다. 이미지의 크기를 desiredWidth x desiredHeight로 조정합니다.
-                            e.Graphics.DrawImage(image, new Rectangle(location2.X, location2.Y, desiredWidth, desiredHeight));
+                                int desiredWidth = 120; // 원하는 너비
+                                int desiredHeight = 20; // 원하는 높이
+                                Point location2 = new Point(label.Left, label.Top);
+                                e.Graphics.DrawImage(image, new Rectangle(location2.X, location2.Y, desiredWidth, desiredHeight));
+                            }
 
 
                         }
