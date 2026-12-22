@@ -34,16 +34,21 @@ namespace label_program
         }
 
         /// <summary>개체번호(trace)로 작업지시(id) + 작업장 + 월령 조회 — 발급 링크 소싱.</summary>
-        public bool ResolveWorkOrderByTrace(string traceNumber, out int rawMeatRecordId, out int plantId, out int ageMonths)
+        public bool ResolveWorkOrderByTrace(string traceNumber, string workMethod, out int rawMeatRecordId, out int plantId, out int ageMonths)
         {
             rawMeatRecordId = 0; plantId = 0; ageMonths = 0;
             using (var db = Open())
+            // 같은 trace 에 자체생산·제품변환(·냉동변환) 지시서가 함께 있을 수 있다(제품변환 가상 지시서는 투입 짝갈비 trace 공유).
+            //   work_method 가 일치하는 지시서를 우선 고른다 — 안 그러면 제품변환 발급이 자체생산 지시서에 붙어 산출물이
+            //   자체생산으로 분류된다(POS·지시서 목록 혼입). 일치가 없으면(옛 데이터) 기존대로 아무 지시서나 폴백.
             using (var cmd = new MySqlCommand(@"SELECT d.id, COALESCE(o.plant_id,0), COALESCE(d.months_of_age,0)
                 FROM production_order_detail d LEFT JOIN production_order o ON o.id=d.id
-                WHERE d.company_id=@co AND d.trace_number=@tr LIMIT 1", db))
+                WHERE d.company_id=@co AND d.trace_number=@tr
+                ORDER BY (o.work_method=@wm) DESC, d.id DESC LIMIT 1", db))
             {
                 cmd.Parameters.AddWithValue("@co", ErpApiClient.ResolveCompanyId(_comType));
                 cmd.Parameters.AddWithValue("@tr", traceNumber ?? "");
+                cmd.Parameters.AddWithValue("@wm", workMethod ?? "");
                 using (var r = cmd.ExecuteReader())
                     if (r.Read()) { rawMeatRecordId = r.GetInt32(0); plantId = r.GetInt32(1); ageMonths = r.GetInt32(2); return true; }
             }
@@ -157,8 +162,10 @@ namespace label_program
                     EnsureColumn(db, "production_stock", "storage_conversion_type", "VARCHAR(20) NULL"); // 변환유형(냉동변환/제품변환)
                     EnsureColumn(db, "production_stock", "conversion_status", "VARCHAR(20) NULL"); // 변환상태(요청/확정)
                     EnsureColumn(db, "production_stock", "conversion_requested_date", "DATE NULL"); // 변환요청일(list_view_set 조회 축)
+                    EnsureColumn(db, "production_stock", "shelf_life_start_date", "DATE NULL"); // 최초생산일 — 라벨 제조일 소스(제품변환은 투입 짝갈비 생산일)
                     EnsureColumn(db, "production_stock", "production_group", "VARCHAR(20) NULL"); // 가공구분(표시/필터 기준)
                     EnsureColumn(db, "production_stock", "gender", "VARCHAR(20) NULL"); // 성별(거세/암) — 동기화분 라벨 성별 표기용(원천 detail 없을 때)
+                    EnsureColumn(db, "production_stock", "label_type_snapshot", "VARCHAR(20) NULL"); // 무항/일반 — 작업지시서 목록·인쇄 무항선택 정본(동기화분 '일반' 오판 방지)
 
                     // 공동라벨 조견표 — 인쇄(PrintExample)가 LEFT JOIN 하므로 동기화 전/실패(ACC 미배포 404)에도
                     //   반드시 존재해야 한다. 여기서 안 만들면 SyncCommonLabelsAsync 가 404 로 CREATE 전에 터져 테이블이 없고,
@@ -921,7 +928,19 @@ namespace label_program
             {
                 var res = await ErpApiClient.IssueLabelAsync(req);
                 if (res != null && res.Success)
+                {
                     MarkSynced(localStockId, localLabelId, res.StockItemId, res.LabelId);
+                    // 최초생산일(라벨 제조일) — 서버가 계산한 값을 로컬 미러 행에 반영. 제품변환 산출물은 투입 짝갈비 생산일이라
+                    //   produced_date(찍은날)와 다르다. 인쇄(PrintExample)가 제조일=COALESCE(shelf_life_start_date, produced_date)로 읽는다.
+                    //   비어오면(멱등 재발급 등) 건드리지 않는다.
+                    if (!string.IsNullOrWhiteSpace(res.ShelfLifeStartDate))
+                    {
+                        string _sls = res.ShelfLifeStartDate.Length >= 10 ? res.ShelfLifeStartDate.Substring(0, 10) : res.ShelfLifeStartDate;
+                        using (var db2 = Open())
+                            Exec(db2, "UPDATE production_stock SET shelf_life_start_date=@sls WHERE id=@id",
+                                add => { add("@sls", _sls); add("@id", localStockId); });
+                    }
+                }
             }
             catch (ErpApiException _ex)
             {
@@ -1011,6 +1030,8 @@ namespace label_program
                     // expires_at 은 ACC 가 timestamptz('2027-01-28 00:00:00+09')로 줄 수 있어 MySQL DATETIME 이 거부
                     //   ("Incorrect datetime value" → 동기화 트랜잭션 전체 롤백). 날짜(YYYY-MM-DD) 10자리만 취해 넣는다.
                     string _expClean = (row.ExpiresAt != null && row.ExpiresAt.Length >= 10) ? row.ExpiresAt.Substring(0, 10) : row.ExpiresAt;
+                    // 최초생산일 — 라벨 제조일 소스. 서버가 'YYYY-MM-DD'(to_char)로 주지만 혹시 모를 tz 꼬리 방지로 10자리만.
+                    string _slsClean = (row.ShelfLifeStartDate != null && row.ShelfLifeStartDate.Length >= 10) ? row.ShelfLifeStartDate.Substring(0, 10) : row.ShelfLifeStartDate;
                     // 이미 로컬에 있으면(그 PC 발급분 등) 변환대상 표식만 갱신. production_group 은 건드리지 않는다
                     //   (변환 전 대상은 '자체생산'; '냉동변환'은 실제 냉동 버튼으로 변환 완료됐을 때만 들어가야 '완료' 판정이 맞다).
                     // product_code 도 ACC 현재값으로 갱신 — 냉동변환 확정 시 바코드는 그대로 두고 product_code 만 냉동 변형으로
@@ -1021,6 +1042,7 @@ namespace label_program
                                SET product_code=COALESCE(NULLIF(@pc,''), product_code),
                                    storage_conversion_type=@sct, conversion_status=@cs,
                                    conversion_requested_date=@crd,
+                                   shelf_life_start_date=COALESCE(NULLIF(@sls,''), shelf_life_start_date),
                                    grade_label=COALESCE(NULLIF(@gl,''), grade_label),
                                    carcass_no=COALESCE(NULLIF(@cno,''), carcass_no),
                                    age_months=COALESCE(@am, age_months),
@@ -1030,6 +1052,7 @@ namespace label_program
                                    storage_type=COALESCE(NULLIF(@st,''), storage_type),
                                    expires_at=COALESCE(NULLIF(@exp,''), expires_at),
                                    gender=COALESCE(NULLIF(@gd,''), gender),
+                                   label_type_snapshot=COALESCE(NULLIF(@lts,''), label_type_snapshot),
                                    updated_at=NOW()
                                WHERE erp_stock_item_id=@erp", add =>
                     {
@@ -1037,6 +1060,7 @@ namespace label_program
                         add("@sct", (object)row.StorageConversionType ?? DBNull.Value);
                         add("@cs", (object)row.ConversionStatus ?? DBNull.Value);
                         add("@crd", (object)row.ConversionRequestedDate ?? DBNull.Value);
+                        add("@sls", (object)_slsClean ?? DBNull.Value);
                         add("@gl", (object)row.GradeLabel ?? DBNull.Value);
                         add("@cno", (object)row.CarcassNo ?? DBNull.Value);
                         add("@am", (object)row.AgeMonths ?? DBNull.Value);
@@ -1046,6 +1070,7 @@ namespace label_program
                         add("@st", (object)row.StorageType ?? DBNull.Value);
                         add("@exp", (object)_expClean ?? DBNull.Value);
                         add("@gd", (object)row.Gender ?? DBNull.Value);
+                        add("@lts", (object)row.LabelTypeSnapshot ?? DBNull.Value);
                         add("@erp", row.ErpStockItemId);
                     }, tx);
 
@@ -1053,12 +1078,12 @@ namespace label_program
                     Exec(db, @"INSERT INTO production_stock
                                (erp_stock_item_id, company_id, barcode, product_code, product_name, weight, trace_number,
                                 produced_date, carcass_number, branch_id, plant_id, production_group, storage_type,
-                                storage_conversion_type, conversion_status, conversion_requested_date, b_grade_flag,
+                                storage_conversion_type, conversion_status, conversion_requested_date, shelf_life_start_date, b_grade_flag,
                                 production_no, grade_label, carcass_no, age_months, product_report_code_snapshot,
-                                counterparty_legacy_code, raw_meat_record_id, expires_at, gender,
+                                counterparty_legacy_code, raw_meat_record_id, expires_at, gender, label_type_snapshot,
                                 delete_flag, quantity, sync_status, source_domain, created_at, updated_at)
                                SELECT @erp, @co, @bc, @pc, @pn, @wt, @tr, @pd, @cn, @br, @pl, @pg, COALESCE(NULLIF(@st,''),'chilled'),
-                                      @sct, @cs, @crd, @bg, @pno, @gl, @cno, @am, @prc, @cplc, @rmr, NULLIF(@exp,''), @gd,
+                                      @sct, @cs, @crd, NULLIF(@sls,''), @bg, @pno, @gl, @cno, @am, @prc, @cplc, @rmr, NULLIF(@exp,''), @gd, @lts,
                                       0, 0, 'synced', 'production', NOW(), NOW()
                                FROM DUAL
                                WHERE NOT EXISTS (SELECT 1 FROM production_stock WHERE erp_stock_item_id=@erp)", add =>
@@ -1081,6 +1106,7 @@ namespace label_program
                         add("@sct", (object)row.StorageConversionType ?? DBNull.Value);
                         add("@cs", (object)row.ConversionStatus ?? DBNull.Value);
                         add("@crd", (object)row.ConversionRequestedDate ?? DBNull.Value);
+                        add("@sls", (object)_slsClean ?? DBNull.Value);
                         add("@bg", row.BGradeFlag);
                         add("@pno", (object)row.ProductionNo ?? DBNull.Value);
                         // 라벨 인쇄 필드 — ACC 스냅샷.
@@ -1092,6 +1118,7 @@ namespace label_program
                         add("@rmr", (object)row.RawMeatRecordId ?? DBNull.Value);
                         add("@exp", (object)_expClean ?? DBNull.Value);
                         add("@gd", (object)row.Gender ?? DBNull.Value);
+                        add("@lts", (object)row.LabelTypeSnapshot ?? DBNull.Value);
                     }, tx);
                     n++;
                 }

@@ -349,6 +349,7 @@ namespace label_program
         public decimal Weight { get; set; }
         public string TraceNumber { get; set; }
         public string ProducedDate { get; set; }          // "yyyy-MM-dd"
+        public string ShelfLifeStartDate { get; set; }     // 최초생산일 "yyyy-MM-dd" — 라벨 제조일로 찍음(제품변환 산출물은 투입 짝갈비 생산일이라 ProducedDate(찍은날)와 다름)
         public string CarcassNumber { get; set; }
         public int? BranchId { get; set; }
         public int? PlantId { get; set; }
@@ -367,6 +368,7 @@ namespace label_program
         public string StorageType { get; set; }
         public string ExpiresAt { get; set; }               // "yyyy-MM-dd"
         public string Gender { get; set; }                  // 거세/암/수 → 라벨 거세/암소/수소
+        public string LabelTypeSnapshot { get; set; }       // 무항/일반 — 작업지시서 목록·인쇄 무항선택 정본(미동기화 시 '일반' 오판)
     }
 
     internal class WorkOrderDto
@@ -410,6 +412,7 @@ namespace label_program
         public int StockItemId { get; set; }
         public string Barcode { get; set; }
         public bool Deduplicated { get; set; }   // true = 같은 바코드가 이미 있어 재발급 없이 기존 건
+        public string ShelfLifeStartDate { get; set; } // 최초생산일 "yyyy-MM-dd" — 라벨 제조일. 로컬 미러 행에 반영(제품변환 산출물은 투입 짝갈비 생산일). 멱등재발급 시 비어옴
     }
 
     internal class ProductsResponse
