@@ -740,7 +740,9 @@ namespace label_program
                 }
                 else
                 {
-                    sql += "and (s.production_group is null or s.production_group<>'냉동변환') and s.produced_date=@om_date ";
+                    // 자체생산 하단 목록은 자체생산분만. 냉동변환·제품변환 산출물은 같은 trace 를 공유하므로 둘 다 제외해야
+                    //   자체생산 지시서에 제품변환 갈비가 섞여 뜨지 않는다(과거엔 냉동변환만 제외해 제품변환이 샜다).
+                    sql += "and (s.production_group is null or s.production_group not in ('냉동변환','제품변환')) and s.produced_date=@om_date ";
                 }
                 sql += "order by s.id desc";
 
@@ -983,24 +985,26 @@ namespace label_program
                 $"[{DateTime.Now:yyyy-MM-dd HH:mm:ss}] {_m}\r\n"); } catch { } };
             _clk($"CLICK value1=[{value1}] value3=[{value3}] os_type={os_type}");
 
-            if (os_type == "2")
+            if (os_type == "2" || os_type == "3")
             {
-                // 냉동변환 대상 제품을 ACC에서 받아 로컬에 upsert — 다른 라벨기에서 찍은 제품도 뜨게(그 PC 로컬엔 없으므로).
-                //   변환일(=화면 날짜)로 조회. 실패해도 발행을 막지 않도록 격리(로컬에 있던 분만 뜸).
+                // 냉동변환(2)·제품변환(3) 대상 제품을 ACC에서 받아 로컬에 upsert — 다른 라벨기에서 찍은 제품도 뜨게(그 PC 로컬엔 없으므로).
+                //   변환유형별(냉동변환/제품변환) 화면 날짜로 조회. 실패해도 발행을 막지 않도록 격리(로컬에 있던 분만 뜸).
+                string _convType = os_type == "2" ? "냉동변환" : "제품변환";
                 try
                 {
                     string _convDate = NewErpRepository.ToIsoDate(dateTimePicker1.Value.ToString("yyyyMMdd"));
-                    // 같은 날짜는 이미 로컬에 받아놨으므로 재동기화 생략(매 클릭 전체 재다운로드/재upsert 가 느림의 원인).
-                    //   → 그 날짜 첫 클릭만 1회 동기화, 이후 클릭은 로컬 조회만 = 즉시.
-                    if (_convDate != _lastConvSyncDate)
+                    // 같은 (유형,날짜)는 이미 로컬에 받아놨으므로 재동기화 생략(매 클릭 전체 재다운로드/재upsert 가 느림의 원인).
+                    //   → 그 (유형,날짜) 첫 클릭만 1회 동기화, 이후 클릭은 로컬 조회만 = 즉시. 유형 포함 키라 2↔3 전환 시에도 각각 1회 동기화.
+                    string _convKey = _convType + "|" + _convDate;
+                    if (_convKey != _lastConvSyncDate)
                     {
-                        _clk("before-sync");
+                        _clk("before-sync " + _convType);
                         var _convRepo = new NewErpRepository(ConnectionHelper.GetConnectionString("local"), GlobalVariables.com_type);
                         // UI 스레드에서 async 를 .GetResult() 로 직접 블로킹하면 내부 await(UI 컨텍스트 복귀)가 교착될 수 있어
                         //   스레드풀로 오프로드(냉동전환 ConvertFrozenAsync 의 Task.Run 패턴과 동일). 교착 방지.
-                        System.Threading.Tasks.Task.Run(() => _convRepo.SyncConversionProductsAsync("냉동변환", _convDate)).GetAwaiter().GetResult();
-                        _lastConvSyncDate = _convDate;
-                        _clk("after-sync-ok");
+                        System.Threading.Tasks.Task.Run(() => _convRepo.SyncConversionProductsAsync(_convType, _convDate)).GetAwaiter().GetResult();
+                        _lastConvSyncDate = _convKey;
+                        _clk("after-sync-ok " + _convType);
                     }
                     else { _clk("sync-skip(cached)"); }
                 }
@@ -2725,7 +2729,11 @@ namespace label_program
                         try
                         {
                             var _repo = new NewErpRepository(ConnectionHelper.GetConnectionString("local"), GlobalVariables.com_type);
-                            int _rid, _pid, _agem; _repo.ResolveWorkOrderByTrace(prod_inum, out _rid, out _pid, out _agem);
+                            // 가공구분(os_type→work_method) — 작업지시 해석·가공구분 양쪽에 쓴다. 같은 trace 에 자체생산·제품변환 지시서가
+                            //   함께 있을 때(제품변환은 짝갈비 trace 공유) os_type 에 맞는 지시서를 골라야 산출물이 올바른 지시서에 붙는다.
+                            //   안 그러면 raw_meat_record_id 가 자체생산 지시서를 가리켜 산출물이 자체생산으로 분류된다(POS·지시서 목록).
+                            string _wm = (os_type == "3" ? "제품변환" : (os_type == "2" ? "냉동변환" : (os_type == "4" ? "임가공" : "자체생산")));
+                            int _rid, _pid, _agem; _repo.ResolveWorkOrderByTrace(prod_inum, _wm, out _rid, out _pid, out _agem);
                             // ★ Task.Run(백그라운드) — UI 스레드에서 직접 .GetResult() 하면 데드락(영구 멈춤).
                             //   컨트롤(checkBox1) 값은 백그라운드에서 접근 불가(cross-thread) → UI 스레드에서 미리 캡처.
                             bool _bGradeFlag = checkBox1.Checked;
@@ -2745,8 +2753,8 @@ namespace label_program
                                 CounterpartyCode = co_code, // 농가 거래처코드(바코드 co_code 원천) → counterparty_legacy_code
                                 CarcassNo = prod_dnum,      // 도체번호 → carcass_no
                                 ProductionNo = production_no, // 가공번호(PC번호+생산일+순번) → production_no
-                                // 가공구분 — 작업지시 종류(os_type)로 결정: 3=제품변환 / 2=냉동변환 / 4=임가공 / 그 외=자체생산.
-                                ProductionGroup = (os_type == "3" ? "제품변환" : (os_type == "2" ? "냉동변환" : (os_type == "4" ? "임가공" : "자체생산"))),
+                                // 가공구분 — 위에서 os_type 으로 정한 work_method(_wm) 재사용(작업지시 해석과 동일 기준).
+                                ProductionGroup = _wm,
                                 BGradeFlag = _bGradeFlag, // 하자(B급) → b_grade_flag (레거시 prod_hajaflag)
                                 ProvisionalUnitCost = decimal.TryParse(prod_punitcost, out var _c) ? _c : (decimal?)null,
                                 AgeMonths = _agem > 0 ? _agem : (int?)null
