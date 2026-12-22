@@ -1099,9 +1099,9 @@ namespace label_program
                         add("@cn", (object)row.CarcassNumber ?? DBNull.Value);
                         add("@br", (object)(row.BranchId ?? 0));
                         add("@pl", (object)row.PlantId ?? DBNull.Value);
-                        // 냉동변환 대상은 변환 전 원본이라 '자체생산'(냉동 버튼 때 '냉동변환'으로 바뀌며 '완료' 판정됨).
-                        //   제품변환은 이미 산출된 제품이라 '제품변환'으로 넣어야 하단 목록(os_type=3, production_group='제품변환')에 뜬다.
-                        add("@pg", conversionType == "제품변환" ? "제품변환" : "자체생산");
+                        // 변환 전 대상의 가공구분은 원본 '자체생산'(ACC 변환대상 전부 자체생산). 실제 냉동변환은 냉동 버튼 때
+                        //   production_group='냉동변환'으로 바뀌며, 그걸로 하단 '완료' 판정이 맞아진다. (제품변환은 여기서 동기화 안 함)
+                        add("@pg", "자체생산");
                         add("@st", (object)row.StorageType ?? DBNull.Value);
                         add("@sct", (object)row.StorageConversionType ?? DBNull.Value);
                         add("@cs", (object)row.ConversionStatus ?? DBNull.Value);

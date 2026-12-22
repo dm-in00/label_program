@@ -985,26 +985,26 @@ namespace label_program
                 $"[{DateTime.Now:yyyy-MM-dd HH:mm:ss}] {_m}\r\n"); } catch { } };
             _clk($"CLICK value1=[{value1}] value3=[{value3}] os_type={os_type}");
 
-            if (os_type == "2" || os_type == "3")
+            if (os_type == "2")
             {
-                // 냉동변환(2)·제품변환(3) 대상 제품을 ACC에서 받아 로컬에 upsert — 다른 라벨기에서 찍은 제품도 뜨게(그 PC 로컬엔 없으므로).
-                //   변환유형별(냉동변환/제품변환) 화면 날짜로 조회. 실패해도 발행을 막지 않도록 격리(로컬에 있던 분만 뜸).
-                string _convType = os_type == "2" ? "냉동변환" : "제품변환";
+                // 냉동변환 대상 제품을 ACC에서 받아 로컬에 upsert — 다른 라벨기에서 찍은 제품도 뜨게(그 PC 로컬엔 없으므로).
+                //   변환일(=화면 날짜)로 조회. 실패해도 발행을 막지 않도록 격리(로컬에 있던 분만 뜸).
+                //   ⚠️제품변환(os_type=3)은 여기서 동기화하지 않는다 — conversion-products('제품변환')는 변환 "대상(짝갈비 등 원료)"을
+                //     반환하는데 그걸 production_group='제품변환'으로 넣으면 하단 목록에 원료(짝갈비)가 뜨고 냉동 원료 땐 탭이 냉동으로 바뀐다.
                 try
                 {
                     string _convDate = NewErpRepository.ToIsoDate(dateTimePicker1.Value.ToString("yyyyMMdd"));
-                    // 같은 (유형,날짜)는 이미 로컬에 받아놨으므로 재동기화 생략(매 클릭 전체 재다운로드/재upsert 가 느림의 원인).
-                    //   → 그 (유형,날짜) 첫 클릭만 1회 동기화, 이후 클릭은 로컬 조회만 = 즉시. 유형 포함 키라 2↔3 전환 시에도 각각 1회 동기화.
-                    string _convKey = _convType + "|" + _convDate;
-                    if (_convKey != _lastConvSyncDate)
+                    // 같은 날짜는 이미 로컬에 받아놨으므로 재동기화 생략(매 클릭 전체 재다운로드/재upsert 가 느림의 원인).
+                    //   → 그 날짜 첫 클릭만 1회 동기화, 이후 클릭은 로컬 조회만 = 즉시.
+                    if (_convDate != _lastConvSyncDate)
                     {
-                        _clk("before-sync " + _convType);
+                        _clk("before-sync");
                         var _convRepo = new NewErpRepository(ConnectionHelper.GetConnectionString("local"), GlobalVariables.com_type);
                         // UI 스레드에서 async 를 .GetResult() 로 직접 블로킹하면 내부 await(UI 컨텍스트 복귀)가 교착될 수 있어
                         //   스레드풀로 오프로드(냉동전환 ConvertFrozenAsync 의 Task.Run 패턴과 동일). 교착 방지.
-                        System.Threading.Tasks.Task.Run(() => _convRepo.SyncConversionProductsAsync(_convType, _convDate)).GetAwaiter().GetResult();
-                        _lastConvSyncDate = _convKey;
-                        _clk("after-sync-ok " + _convType);
+                        System.Threading.Tasks.Task.Run(() => _convRepo.SyncConversionProductsAsync("냉동변환", _convDate)).GetAwaiter().GetResult();
+                        _lastConvSyncDate = _convDate;
+                        _clk("after-sync-ok");
                     }
                     else { _clk("sync-skip(cached)"); }
                 }
