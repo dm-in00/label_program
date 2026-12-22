@@ -110,7 +110,8 @@ namespace label_program
                 counterpartyCode = req.CounterpartyCode,        // co_code(농가 거래처코드)
                 carcassNo = req.CarcassNo,                       // prod_dnum(도체번호)
                 productionNo = req.ProductionNo,                 // 가공번호(PC번호+생산일+순번) → production_no·source_item_id verbatim
-                productionGroup = req.ProductionGroup             // 가공구분(자체생산/냉동변환/제품변환/임가공) → production_group
+                productionGroup = req.ProductionGroup,            // 가공구분(자체생산/냉동변환/제품변환/임가공) → production_group
+                labelType = req.LabelType                        // 무항/일반(comboBox1) → label_type_snapshot (웹앱·변환투입·작업지시서 무항판정)
             };
             var text = await PostAsync("/produce/label-device/issue", body);
             return JsonSerializer.Deserialize<IssueResultDto>(text, JsonOpts);
@@ -324,6 +325,7 @@ namespace label_program
         public string CarcassNo { get; set; }          // prod_dnum(도체번호) → carcass_no
         public string ProductionNo { get; set; }       // 가공번호 = PC번호+생산일(YYYYMMDD)+그날 발급순번(4자리) → production_no
         public string ProductionGroup { get; set; }    // 가공구분: 자체생산/냉동변환/제품변환/임가공 (작업지시 종류, os_type 유래) → production_group
+        public string LabelType { get; set; }           // 무항/일반(comboBox1 선택) → label_type_snapshot
     }
 
     // ── 응답 DTO (camelCase JSON ↔ PascalCase, PropertyNameCaseInsensitive) ──

@@ -2755,6 +2755,8 @@ namespace label_program
                                 ProductionNo = production_no, // 가공번호(PC번호+생산일+순번) → production_no
                                 // 가공구분 — 위에서 os_type 으로 정한 work_method(_wm) 재사용(작업지시 해석과 동일 기준).
                                 ProductionGroup = _wm,
+                                // 무항/일반 — 작업자가 고른 comboBox1 값을 서버 label_type_snapshot 에 저장(웹앱·변환투입 무항판정 정합).
+                                LabelType = comboBox1.SelectedItem != null ? comboBox1.SelectedItem.ToString() : null,
                                 BGradeFlag = _bGradeFlag, // 하자(B급) → b_grade_flag (레거시 prod_hajaflag)
                                 ProvisionalUnitCost = decimal.TryParse(prod_punitcost, out var _c) ? _c : (decimal?)null,
                                 AgeMonths = _agem > 0 ? _agem : (int?)null
