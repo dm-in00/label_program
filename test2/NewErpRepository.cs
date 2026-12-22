@@ -160,6 +160,19 @@ namespace label_program
                     EnsureColumn(db, "production_stock", "production_group", "VARCHAR(20) NULL"); // 가공구분(표시/필터 기준)
                     EnsureColumn(db, "production_stock", "gender", "VARCHAR(20) NULL"); // 성별(거세/암) — 동기화분 라벨 성별 표기용(원천 detail 없을 때)
 
+                    // 공동라벨 조견표 — 인쇄(PrintExample)가 LEFT JOIN 하므로 동기화 전/실패(ACC 미배포 404)에도
+                    //   반드시 존재해야 한다. 여기서 안 만들면 SyncCommonLabelsAsync 가 404 로 CREATE 전에 터져 테이블이 없고,
+                    //   인쇄가 'Table common_label_resolved doesn't exist' 로 크래시한다. 빈 테이블이면 인쇄는 공란(정상).
+                    using (var clt = new MySqlCommand(
+                        @"CREATE TABLE IF NOT EXISTS common_label_resolved (
+                            id BIGINT NOT NULL AUTO_INCREMENT, company_id VARCHAR(36) NOT NULL,
+                            partner_company_id VARCHAR(36) NULL, branch_id INT NULL,
+                            cert_number VARCHAR(200) NULL, cert_item VARCHAR(200) NULL,
+                            producer_name VARCHAR(200) NULL, address VARCHAR(300) NULL,
+                            PRIMARY KEY (id), KEY idx_common_label_lookup (company_id, partner_company_id, branch_id)
+                          ) ENGINE=InnoDB DEFAULT CHARSET=utf8 COLLATE=utf8_general_ci", db))
+                    { clt.ExecuteNonQuery(); }
+
                     // 문자셋 교정 — 서버 기본값(latin1_swedish_ci)으로 생성된 기존 미러 테이블은 한글 저장·비교가
                     //   불가(동기화 'Incorrect string value', 조회 'Illegal mix of collations'). CREATE TABLE IF NOT EXISTS
                     //   는 기존 테이블 문자셋을 못 바꾸므로 utf8(레거시 테이블·커넥션 Charset=utf8 과 동일)로 한 번 변환.
