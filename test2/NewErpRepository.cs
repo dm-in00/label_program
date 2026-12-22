@@ -63,17 +63,27 @@ namespace label_program
         public static void RunFullSync(string localConn, string comType, string productionDate = null)
         {
             var repo = new NewErpRepository(localConn, comType);
-            repo.SyncMastersAsync().GetAwaiter().GetResult();
-            repo.SyncProductsAsync().GetAwaiter().GetResult();
-            repo.SyncReportNumbersAsync().GetAwaiter().GetResult();
-            repo.SyncEcoCertificationsAsync().GetAwaiter().GetResult();
+            // 단계별 로그 — 어느 동기화에서 멈추는지(로딩 안 넘어감) 로그로 즉시 짚을 수 있게 한다.
+            RepoLog("RunFullSync: masters 시작"); repo.SyncMastersAsync().GetAwaiter().GetResult(); RepoLog("RunFullSync: masters 완료");
+            RepoLog("RunFullSync: products 시작"); repo.SyncProductsAsync().GetAwaiter().GetResult(); RepoLog("RunFullSync: products 완료");
+            RepoLog("RunFullSync: reportNumbers 시작"); repo.SyncReportNumbersAsync().GetAwaiter().GetResult(); RepoLog("RunFullSync: reportNumbers 완료");
+            RepoLog("RunFullSync: ecoCerts 시작"); repo.SyncEcoCertificationsAsync().GetAwaiter().GetResult(); RepoLog("RunFullSync: ecoCerts 완료");
+            RepoLog("RunFullSync: commonLabels 시작"); repo.SyncCommonLabelsAsync().GetAwaiter().GetResult(); RepoLog("RunFullSync: commonLabels 완료");
             // 설정 지점(main_setting.part = branch_id: 1 영천 / 2 청주)만 작업지시를 받아온다 — 전 지점 수신 방지.
             //   part 가 없거나 0 이면 null(전 지점). 서버 피드가 branchId 로 필터함.
             int? branchId = repo.ReadSettingBranchId();
+            RepoLog($"RunFullSync: workOrders 시작(branchId={(branchId.HasValue ? branchId.ToString() : "null")})");
             repo.SyncWorkOrdersAsync(productionDate, branchId).GetAwaiter().GetResult();
+            RepoLog("RunFullSync: workOrders 완료");
+            // 마감(04 원료육구입) 캐시 — 생산일별 발급/삭제 차단 판정용. 엔드포인트 미배포(404)·실패해도 앱 실행을
+            //   막지 않도록 격리(fail-open: 로컬이 비면 미마감 취급). 원인은 log.txt 로 남긴다.
+            RepoLog("RunFullSync: closings 시작");
+            try { repo.SyncClosingsAsync(branchId).GetAwaiter().GetResult(); RepoLog("RunFullSync: closings 완료"); }
+            catch (Exception ex) { RepoLog($"SyncClosings 실패(무시): {ex.Message}"); }
             // 기본생산 스펙은 부가기능(부위 버튼 회색). 실패(엔드포인트 미배포 404 등)해도 위 필수 동기화·앱 실행을
             //   막지 않도록 맨 뒤 + 개별 격리. 원인은 log.txt 로 남긴다.
-            try { repo.SyncBasicPartsAsync().GetAwaiter().GetResult(); }
+            RepoLog("RunFullSync: basicParts 시작");
+            try { repo.SyncBasicPartsAsync().GetAwaiter().GetResult(); RepoLog("RunFullSync: basicParts 완료"); }
             catch (Exception ex) { RepoLog($"SyncBasicParts 실패(무시): {ex.Message}"); }
         }
 
@@ -138,8 +148,28 @@ namespace label_program
                     //   MySQL 은 ADD COLUMN IF NOT EXISTS 미지원 → information_schema 로 존재확인 후 ALTER.
                     EnsureColumn(db, "product_type", "part_type", "VARCHAR(20) NULL"); // 정육/부산물 구분(byproduct/meat/...)
                     EnsureColumn(db, "product_type", "part_name", "VARCHAR(100) NULL"); // 부위명(product_part.part_name) — 라벨/재고 보강용
+                    EnsureColumn(db, "production_order_detail", "farmer_address", "VARCHAR(300) NULL"); // 농가 실주소(레거시 ba_company.co_addr) — 라벨 입고업체주소
                     // 중량은 DB에서 소수점 2자리만 저장(라벨 2자리 표기). 기존 DECIMAL(10,4) 테이블은 MODIFY 로 한 번 교정(반올림).
                     EnsureColumnScale(db, "production_stock", "weight", 2, "DECIMAL(10,2) NOT NULL DEFAULT 0");
+                    // 냉동/제품변환 대상 동기화용 컬럼 — base 스키마(new_erp_schema.sql)엔 있으나, 그 컬럼 추가 전에
+                    //   생성된 기존 PC 의 production_stock 엔 없어 SyncConversionProductsAsync upsert 가 조용히 실패했다.
+                    //   없으면 변환대상이 로컬에 안 담겨 하단 목록(list_view_set os_type=2)이 빈다 → 개별 보강.
+                    EnsureColumn(db, "production_stock", "storage_conversion_type", "VARCHAR(20) NULL"); // 변환유형(냉동변환/제품변환)
+                    EnsureColumn(db, "production_stock", "conversion_status", "VARCHAR(20) NULL"); // 변환상태(요청/확정)
+                    EnsureColumn(db, "production_stock", "conversion_requested_date", "DATE NULL"); // 변환요청일(list_view_set 조회 축)
+                    EnsureColumn(db, "production_stock", "production_group", "VARCHAR(20) NULL"); // 가공구분(표시/필터 기준)
+                    EnsureColumn(db, "production_stock", "gender", "VARCHAR(20) NULL"); // 성별(거세/암) — 동기화분 라벨 성별 표기용(원천 detail 없을 때)
+
+                    // 문자셋 교정 — 서버 기본값(latin1_swedish_ci)으로 생성된 기존 미러 테이블은 한글 저장·비교가
+                    //   불가(동기화 'Incorrect string value', 조회 'Illegal mix of collations'). CREATE TABLE IF NOT EXISTS
+                    //   는 기존 테이블 문자셋을 못 바꾸므로 utf8(레거시 테이블·커넥션 Charset=utf8 과 동일)로 한 번 변환.
+                    foreach (var t in new[] {
+                        "branch", "plant", "slaughter_house", "product_part", "product_type",
+                        "product_basic_list", "production_reservation", "production_report_number",
+                        "production_eco_certification", "production_order_detail", "production_order",
+                        "production_stock", "production_label", "production_stock_cost", "production_closing",
+                        "common_label_resolved" })
+                        EnsureTableCharset(db, t);
                 }
                 RepoLog("로컬 미러 스키마 보장 완료");
             }
@@ -173,6 +203,23 @@ namespace label_program
                 if (Convert.ToInt32(scale) != expectedScale)
                     using (var alt = new MySqlCommand($"ALTER TABLE {table} MODIFY COLUMN {column} {ddlType}", db))
                         alt.ExecuteNonQuery();
+            }
+        }
+
+        /// <summary>테이블 문자셋이 utf8 계열이 아니면(서버 기본 latin1 로 생성된 기존 미러) utf8/utf8_general_ci 로 변환.
+        /// 이미 utf8* 이면 no-op(매 부팅 테이블 재빌드 방지). 테이블이 없으면 CREATE 가 처리하므로 건너뛴다.</summary>
+        private static void EnsureTableCharset(MySqlConnection db, string table)
+        {
+            using (var chk = new MySqlCommand(
+                "SELECT TABLE_COLLATION FROM information_schema.TABLES WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME=@t", db))
+            {
+                chk.Parameters.AddWithValue("@t", table);
+                var coll = chk.ExecuteScalar();
+                if (coll == null || coll == DBNull.Value) return; // 테이블 없음 → CREATE 가 utf8 로 생성
+                if (coll.ToString().StartsWith("utf8", StringComparison.OrdinalIgnoreCase)) return; // 이미 utf8 계열
+                using (var alt = new MySqlCommand(
+                    $"ALTER TABLE {table} CONVERT TO CHARACTER SET utf8 COLLATE utf8_general_ci", db))
+                    alt.ExecuteNonQuery();
             }
         }
 
@@ -386,20 +433,20 @@ namespace label_program
                     // detail(1두)
                     Exec(db, @"INSERT INTO production_order_detail
                         (id, company_id, branch_id, counterparty_company_id, trace_number, slaughter_house,
-                         grade, gender, product_name, farmer_name, carcass_number, cold_weight, live_weight,
+                         grade, gender, product_name, farmer_name, farmer_address, carcass_number, cold_weight, live_weight,
                          marbling, meat_color, texture, maturity, yield_grade, months_of_age, is_eco_friendly,
                          slaughter_date, judge_date)
-                        VALUES (@id,@co,@br,@cp,@tr,@sh,@gr,@ge,@pn,@fn,@cn,@cw,@lw,@mb,@mc,@tx,@mt,@yg,@mo,@eco,@sd,@jd)
+                        VALUES (@id,@co,@br,@cp,@tr,@sh,@gr,@ge,@pn,@fn,@fa,@cn,@cw,@lw,@mb,@mc,@tx,@mt,@yg,@mo,@eco,@sd,@jd)
                         ON DUPLICATE KEY UPDATE company_id=@co, branch_id=@br, counterparty_company_id=@cp,
                          trace_number=@tr, slaughter_house=@sh, grade=@gr, gender=@ge, product_name=@pn,
-                         farmer_name=@fn, carcass_number=@cn, cold_weight=@cw, live_weight=@lw, marbling=@mb,
+                         farmer_name=@fn, farmer_address=@fa, carcass_number=@cn, cold_weight=@cw, live_weight=@lw, marbling=@mb,
                          meat_color=@mc, texture=@tx, maturity=@mt, yield_grade=@yg, months_of_age=@mo,
                          is_eco_friendly=@eco, slaughter_date=@sd, judge_date=@jd, updated_at=NOW()",
                         p => {
                             p("@id", w.RawMeatRecordId); p("@co", w.CompanyId); p("@br", (object)w.BranchId ?? DBNull.Value);
                             p("@cp", (object)w.CounterpartyCompanyId ?? DBNull.Value); p("@tr", w.TraceNumber);
                             p("@sh", w.SlaughterHouse); p("@gr", w.Grade); p("@ge", w.Gender); p("@pn", w.ProductName);
-                            p("@fn", w.FarmerName); p("@cn", w.CarcassNumber); p("@cw", (object)w.ColdWeight ?? DBNull.Value);
+                            p("@fn", w.FarmerName); p("@fa", (object)w.FarmerAddress ?? DBNull.Value); p("@cn", w.CarcassNumber); p("@cw", (object)w.ColdWeight ?? DBNull.Value);
                             p("@lw", (object)w.LiveWeight ?? DBNull.Value); p("@mb", w.Marbling); p("@mc", w.MeatColor);
                             p("@tx", w.Texture); p("@mt", w.Maturity); p("@yg", w.YieldGrade);
                             p("@mo", (object)w.MonthsOfAge ?? DBNull.Value); p("@eco", w.IsEcoFriendly ? 1 : 0);
@@ -418,6 +465,46 @@ namespace label_program
                         }, tx);
                 }
                 tx.Commit();
+            }
+            return list.Count;
+        }
+
+        /// <summary>마감 동기화 — ERP posted (지점·카테고리·일자)를 로컬 production_closing 으로 교체(회사×카테고리 삭제 후 삽입).
+        /// 라벨 PC 가 켤 때 받아 적재하고, 생산일별 발급/삭제 차단 판정에 로컬로 대조한다(실시간 조회 안 함).
+        /// category 기본 "04"(원료육구입). 취소(reversed) 마감은 서버가 제외하므로 로컬엔 posted 만 남는다.</summary>
+        public async Task<int> SyncClosingsAsync(int? branchId, string category = "04")
+        {
+            // 지점 미해석(null)이면 서버가 전지점 마감을 반환 → Form1 의 지점무관 조회가 타지점 마감으로 오차단한다.
+            //   라벨 PC 는 단일지점이므로 지점을 모르면 마감 캐시를 비워 fail-open(미마감 취급)으로 둔다(과차단 방지).
+            var list = branchId == null
+                ? new List<ClosingDto>()
+                : await ErpApiClient.SyncClosingsAsync(_comType, branchId, category);
+            var co = ErpApiClient.ResolveCompanyId(_comType);
+            using (var db = Open())
+            {
+                // 로컬 미러 테이블이 없을 수 있음(스키마 미적용 PC) — 없으면 생성.
+                using (var ct = new MySqlCommand(
+                    @"CREATE TABLE IF NOT EXISTS production_closing (
+                        id BIGINT NOT NULL AUTO_INCREMENT, company_id VARCHAR(36) NOT NULL,
+                        branch_id INT NULL, category VARCHAR(2) NOT NULL, closing_date DATE NOT NULL,
+                        PRIMARY KEY (id), KEY idx_closing_lookup (company_id, category, closing_date)
+                      ) ENGINE=InnoDB DEFAULT CHARSET=utf8 COLLATE=utf8_general_ci", db))
+                { ct.ExecuteNonQuery(); }
+
+                // 서버는 posted 만 반환(취소분 제외). 회사×카테고리 범위를 비우고 다시 채워야 취소된 날짜가 로컬에 안 남는다.
+                using (var tx = db.BeginTransaction())
+                {
+                    using (var del = new MySqlCommand(
+                        "DELETE FROM production_closing WHERE company_id=@co AND category=@cat", db, tx))
+                    { del.Parameters.AddWithValue("@co", co); del.Parameters.AddWithValue("@cat", category); del.ExecuteNonQuery(); }
+                    foreach (var c in list)
+                        Exec(db, @"INSERT INTO production_closing (company_id, branch_id, category, closing_date)
+                            VALUES (@co,@br,@cat,@cd)",
+                            p => { p("@co", co); p("@br", (object)c.BranchId ?? DBNull.Value);
+                                   p("@cat", string.IsNullOrEmpty(c.Category) ? category : c.Category);
+                                   p("@cd", c.ClosingDate); }, tx);
+                    tx.Commit();
+                }
             }
             return list.Count;
         }
@@ -460,9 +547,12 @@ namespace label_program
         {
             var list = await ErpApiClient.SyncReportNumbersAsync(_comType);
             var co = ErpApiClient.ResolveCompanyId(_comType);
+            // 트랜잭션으로 묶음 — 품목보고번호는 수천~1만여 건이라, autocommit 한 건씩 넣으면 커밋마다 디스크 fsync 가
+            //   생겨 느린 라벨 PC 에서 시작 동기화가 수 분~수십 분 멈춘 듯 보인다. products 동기화와 같은 단일 커밋.
             using (var db = Open())
+            using (var tx = db.BeginTransaction())
             {
-                using (var del = new MySqlCommand("DELETE FROM production_report_number WHERE company_id=@co", db))
+                using (var del = new MySqlCommand("DELETE FROM production_report_number WHERE company_id=@co", db, tx))
                 { del.Parameters.AddWithValue("@co", co); del.ExecuteNonQuery(); }
                 foreach (var r in list)
                     Exec(db, @"INSERT INTO production_report_number
@@ -470,7 +560,8 @@ namespace label_program
                         VALUES (@co,@pc,@pl,@fa,@mm,@rn)",
                         p => { p("@co", co); p("@pc", r.ProductCode); p("@pl", (object)r.PlantId ?? DBNull.Value);
                                p("@fa", (object)r.FaCode ?? DBNull.Value); p("@mm", (object)r.MmNo ?? DBNull.Value);
-                               p("@rn", r.ReportNumber); });
+                               p("@rn", r.ReportNumber); }, tx);
+                tx.Commit();
             }
         }
 
@@ -495,9 +586,11 @@ namespace label_program
         {
             var list = await ErpApiClient.SyncEcoCertificationsAsync(_comType);
             var co = ErpApiClient.ResolveCompanyId(_comType);
+            // reportNumbers 와 같은 이유로 단일 트랜잭션(인증 건수는 적지만 같은 autocommit fsync 지연 패턴 예방).
             using (var db = Open())
+            using (var tx = db.BeginTransaction())
             {
-                using (var del = new MySqlCommand("DELETE FROM production_eco_certification WHERE company_id=@co", db))
+                using (var del = new MySqlCommand("DELETE FROM production_eco_certification WHERE company_id=@co", db, tx))
                 { del.Parameters.AddWithValue("@co", co); del.ExecuteNonQuery(); }
                 foreach (var e in list)
                     Exec(db, @"INSERT INTO production_eco_certification
@@ -506,7 +599,45 @@ namespace label_program
                         p => { p("@co", co); p("@shid", (object)e.SlaughterHouseId ?? DBNull.Value);
                                p("@shnm", (object)e.SlaughterHouseName ?? DBNull.Value); p("@pn", (object)e.ProducerName ?? DBNull.Value);
                                p("@ad", (object)e.Address ?? DBNull.Value); p("@cn", (object)e.CertNumber ?? DBNull.Value);
-                               p("@ci", (object)e.CertItem ?? DBNull.Value); });
+                               p("@ci", (object)e.CertItem ?? DBNull.Value); }, tx);
+                tx.Commit();
+            }
+        }
+
+        /// <summary>공동라벨(무항생/친환경 인증) 동기화 — common_label_resolved 교체(회사분 삭제 후 삽입).
+        /// 회사×농가(partner_company_id)×지점(branch_id)별 4값. 인쇄 때 아이템 농가코드+지점으로 조인.
+        /// collation 은 production_stock(utf8_general_ci)과 맞춰 조인 시 'Illegal mix of collations' 를 피한다.</summary>
+        public async Task SyncCommonLabelsAsync()
+        {
+            var list = await ErpApiClient.SyncCommonLabelsAsync(_comType);
+            var co = ErpApiClient.ResolveCompanyId(_comType);
+            using (var db = Open())
+            {
+                // 로컬 미러 테이블이 없을 수 있음(스키마 미적용 PC) — 없으면 생성(production_closing 패턴).
+                using (var ct = new MySqlCommand(
+                    @"CREATE TABLE IF NOT EXISTS common_label_resolved (
+                        id BIGINT NOT NULL AUTO_INCREMENT, company_id VARCHAR(36) NOT NULL,
+                        partner_company_id VARCHAR(36) NULL, branch_id INT NULL,
+                        cert_number VARCHAR(200) NULL, cert_item VARCHAR(200) NULL,
+                        producer_name VARCHAR(200) NULL, address VARCHAR(300) NULL,
+                        PRIMARY KEY (id), KEY idx_common_label_lookup (company_id, partner_company_id, branch_id)
+                      ) ENGINE=InnoDB DEFAULT CHARSET=utf8 COLLATE=utf8_general_ci", db))
+                { ct.ExecuteNonQuery(); }
+
+                using (var tx = db.BeginTransaction())
+                {
+                    using (var del = new MySqlCommand("DELETE FROM common_label_resolved WHERE company_id=@co", db, tx))
+                    { del.Parameters.AddWithValue("@co", co); del.ExecuteNonQuery(); }
+                    foreach (var e in list)
+                        Exec(db, @"INSERT INTO common_label_resolved
+                            (company_id, partner_company_id, branch_id, cert_number, cert_item, producer_name, address)
+                            VALUES (@co,@pc,@br,@cn,@ci,@pn,@ad)",
+                            p => { p("@co", co); p("@pc", (object)e.PartnerCompanyId ?? DBNull.Value);
+                                   p("@br", e.BranchId); p("@cn", (object)e.CertNumber ?? DBNull.Value);
+                                   p("@ci", (object)e.CertItem ?? DBNull.Value); p("@pn", (object)e.ProducerName ?? DBNull.Value);
+                                   p("@ad", (object)e.Address ?? DBNull.Value); }, tx);
+                    tx.Commit();
+                }
             }
         }
 
@@ -594,7 +725,7 @@ namespace label_program
                         branch_id INT NULL, grade VARCHAR(20) NOT NULL, part_code VARCHAR(3) NOT NULL,
                         storage_type VARCHAR(20) NOT NULL, PRIMARY KEY (id),
                         KEY idx_basic_list_lookup (company_id, grade, branch_id, part_code)
-                      ) ENGINE=InnoDB", db))
+                      ) ENGINE=InnoDB DEFAULT CHARSET=utf8 COLLATE=utf8_general_ci", db))
                 { ct.ExecuteNonQuery(); }
 
                 // 삭제+삽입을 한 트랜잭션으로 — 수천 건도 커밋 1회라 빠르다(건별 autocommit 방지).
@@ -631,7 +762,7 @@ namespace label_program
                         branch_id INT NULL, production_date DATE NOT NULL, grade VARCHAR(20) NOT NULL,
                         part_code VARCHAR(3) NOT NULL, storage_type VARCHAR(20) NOT NULL, PRIMARY KEY (id),
                         KEY idx_reservation_lookup (company_id, production_date, grade, branch_id, part_code)
-                      ) ENGINE=InnoDB", db))
+                      ) ENGINE=InnoDB DEFAULT CHARSET=utf8 COLLATE=utf8_general_ci", db))
                 { ct.ExecuteNonQuery(); }
 
                 using (var tx = db.BeginTransaction())
@@ -715,7 +846,7 @@ namespace label_program
                     p => {
                         p("@co", ErpApiClient.ResolveCompanyId(req.ComType)); p("@rm", req.RawMeatRecordId);
                         p("@pno", (object)req.ProductionNo ?? DBNull.Value); // 가공번호
-                        p("@pg", "자체생산"); p("@pc", (object)req.ProcessorCompanyId ?? DBNull.Value);
+                        p("@pg", string.IsNullOrEmpty(req.ProductionGroup) ? "자체생산" : req.ProductionGroup); p("@pc", (object)req.ProcessorCompanyId ?? DBNull.Value);
                         p("@prc", req.ProductCode); p("@bc", req.Barcode); p("@wt", req.WeightKg);
                         p("@pd", req.ProducedDate); p("@pl", req.PlantId); // branch_id 는 plant 에서 조회(위 서브쿼리)
                         p("@sld", (object)req.ShelfLifeDays ?? DBNull.Value); p("@exp", (object)req.ExpirationDate ?? DBNull.Value);
@@ -751,7 +882,7 @@ namespace label_program
                     VALUES (@co,@si,@rm,@pg,@pc,@prc,@bc,@wt,@pd,@ib,NOW(),'pending')",
                     p => {
                         p("@co", ErpApiClient.ResolveCompanyId(req.ComType)); p("@si", localStockId); p("@rm", req.RawMeatRecordId);
-                        p("@pg", "자체생산"); p("@pc", (object)req.ProcessorCompanyId ?? DBNull.Value);
+                        p("@pg", string.IsNullOrEmpty(req.ProductionGroup) ? "자체생산" : req.ProductionGroup); p("@pc", (object)req.ProcessorCompanyId ?? DBNull.Value);
                         p("@prc", req.ProductCode); p("@bc", req.Barcode); p("@wt", req.WeightKg);
                         p("@pd", req.ProducedDate); p("@ib", (object)req.IssuedBy ?? DBNull.Value);
                     });
@@ -832,14 +963,120 @@ namespace label_program
                 } catch (ErpApiException _ex) { RepoLog($"삭제 재전송 실패: barcode={d.barcode} status={_ex.StatusCode} body={_ex.ResponseBody}"); }
         }
 
-        /// <summary>냉동전환 — 로컬 갱신 + 새 ERP 전송(바코드 기준).</summary>
-        public async Task ConvertFrozenAsync(string barcode)
+        /// <summary>냉동전환 — 로컬 갱신 + 새 ERP 전송(바코드 기준). productCode 지정 시 바코드는 그대로 두고
+        ///   product_code 만 그 값(같은 제품의 냉동 변형)으로 교체. 빈값이면 기존 코드 유지(COALESCE/NULLIF).</summary>
+        public async Task ConvertFrozenAsync(string barcode, string productCode = null)
         {
             using (var db = Open())
-                Exec(db, "UPDATE production_stock SET production_group='냉동변환', storage_type='frozen', updated_at=NOW() WHERE barcode=@bc",
-                    p => p("@bc", barcode));
-            try { await ErpApiClient.ConvertFrozenAsync(_comType, barcode); }
+                Exec(db, "UPDATE production_stock SET production_group='냉동변환', storage_type='frozen', product_code=COALESCE(NULLIF(@pc,''), product_code), updated_at=NOW() WHERE barcode=@bc",
+                    p => { p("@bc", barcode); p("@pc", (object)productCode ?? DBNull.Value); });
+            try { await ErpApiClient.ConvertFrozenAsync(_comType, barcode, productCode); }
             catch (ErpApiException _ex) { RepoLog($"냉동전환 전송 실패: barcode={barcode} status={_ex.StatusCode} body={_ex.ResponseBody}"); }
+        }
+
+        /// <summary>변환대상 제품 동기화 — ACC에서 그날 냉동변환/제품변환 대상을 받아 로컬 production_stock 에 upsert.
+        ///   타 PC 에서 발급돼 로컬에 없던 제품도 변환·인쇄할 수 있게 한다(로컬은 그 PC 발급분만 있었음).
+        ///   production_group=변환유형으로 표시(목록 필터 기준). 변환 전이라 storage_type 은 삽입 시 'chilled'.
+        ///   기존 로컬행(그 PC 발급분)은 변환유형만 표시 갱신, 없던 건 ACC 값으로 삽입(erp_stock_item_id 기준 멱등).</summary>
+        public async Task<int> SyncConversionProductsAsync(string conversionType, string conversionDate)
+        {
+            var list = await ErpApiClient.SyncConversionProductsAsync(_comType, conversionType, conversionDate);
+            int n = 0;
+            using (var db = Open())
+            using (var tx = db.BeginTransaction())
+            {
+                foreach (var row in list)
+                {
+                    // expires_at 은 ACC 가 timestamptz('2027-01-28 00:00:00+09')로 줄 수 있어 MySQL DATETIME 이 거부
+                    //   ("Incorrect datetime value" → 동기화 트랜잭션 전체 롤백). 날짜(YYYY-MM-DD) 10자리만 취해 넣는다.
+                    string _expClean = (row.ExpiresAt != null && row.ExpiresAt.Length >= 10) ? row.ExpiresAt.Substring(0, 10) : row.ExpiresAt;
+                    // 이미 로컬에 있으면(그 PC 발급분 등) 변환대상 표식만 갱신. production_group 은 건드리지 않는다
+                    //   (변환 전 대상은 '자체생산'; '냉동변환'은 실제 냉동 버튼으로 변환 완료됐을 때만 들어가야 '완료' 판정이 맞다).
+                    // product_code 도 ACC 현재값으로 갱신 — 냉동변환 확정 시 바코드는 그대로 두고 product_code 만 냉동 변형으로
+                    //   바뀌므로(서버), 로컬도 따라가야 제품코드/품명이 변환 후 값으로 보인다. 빈값이면 기존 유지(COALESCE/NULLIF).
+                    // product_code + 라벨 인쇄 필드(등급/도체/개월령/품목보고번호/업체코드/개체링크/보관/유통기한)도 ACC 현재값으로 갱신.
+                    //   동기화분(타 PC 발급)도 라벨에 비지 않게. 빈값/NULL 이면 COALESCE 로 기존 유지(지우지 않음).
+                    Exec(db, @"UPDATE production_stock
+                               SET product_code=COALESCE(NULLIF(@pc,''), product_code),
+                                   storage_conversion_type=@sct, conversion_status=@cs,
+                                   conversion_requested_date=@crd,
+                                   grade_label=COALESCE(NULLIF(@gl,''), grade_label),
+                                   carcass_no=COALESCE(NULLIF(@cno,''), carcass_no),
+                                   age_months=COALESCE(@am, age_months),
+                                   product_report_code_snapshot=COALESCE(NULLIF(@prc,''), product_report_code_snapshot),
+                                   counterparty_legacy_code=COALESCE(NULLIF(@cplc,''), counterparty_legacy_code),
+                                   raw_meat_record_id=COALESCE(@rmr, raw_meat_record_id),
+                                   storage_type=COALESCE(NULLIF(@st,''), storage_type),
+                                   expires_at=COALESCE(NULLIF(@exp,''), expires_at),
+                                   gender=COALESCE(NULLIF(@gd,''), gender),
+                                   updated_at=NOW()
+                               WHERE erp_stock_item_id=@erp", add =>
+                    {
+                        add("@pc", (object)row.ProductCode ?? DBNull.Value);
+                        add("@sct", (object)row.StorageConversionType ?? DBNull.Value);
+                        add("@cs", (object)row.ConversionStatus ?? DBNull.Value);
+                        add("@crd", (object)row.ConversionRequestedDate ?? DBNull.Value);
+                        add("@gl", (object)row.GradeLabel ?? DBNull.Value);
+                        add("@cno", (object)row.CarcassNo ?? DBNull.Value);
+                        add("@am", (object)row.AgeMonths ?? DBNull.Value);
+                        add("@prc", (object)row.ProductReportCode ?? DBNull.Value);
+                        add("@cplc", (object)row.CounterpartyLegacyCode ?? DBNull.Value);
+                        add("@rmr", (object)row.RawMeatRecordId ?? DBNull.Value);
+                        add("@st", (object)row.StorageType ?? DBNull.Value);
+                        add("@exp", (object)_expClean ?? DBNull.Value);
+                        add("@gd", (object)row.Gender ?? DBNull.Value);
+                        add("@erp", row.ErpStockItemId);
+                    }, tx);
+
+                    // 없으면 ACC 값으로 삽입(변환 전 냉장).
+                    Exec(db, @"INSERT INTO production_stock
+                               (erp_stock_item_id, company_id, barcode, product_code, product_name, weight, trace_number,
+                                produced_date, carcass_number, branch_id, plant_id, production_group, storage_type,
+                                storage_conversion_type, conversion_status, conversion_requested_date, b_grade_flag,
+                                production_no, grade_label, carcass_no, age_months, product_report_code_snapshot,
+                                counterparty_legacy_code, raw_meat_record_id, expires_at, gender,
+                                delete_flag, quantity, sync_status, source_domain, created_at, updated_at)
+                               SELECT @erp, @co, @bc, @pc, @pn, @wt, @tr, @pd, @cn, @br, @pl, @pg, COALESCE(NULLIF(@st,''),'chilled'),
+                                      @sct, @cs, @crd, @bg, @pno, @gl, @cno, @am, @prc, @cplc, @rmr, NULLIF(@exp,''), @gd,
+                                      0, 0, 'synced', 'production', NOW(), NOW()
+                               FROM DUAL
+                               WHERE NOT EXISTS (SELECT 1 FROM production_stock WHERE erp_stock_item_id=@erp)", add =>
+                    {
+                        add("@erp", row.ErpStockItemId);
+                        add("@co", ErpApiClient.ResolveCompanyId(_comType));
+                        add("@bc", (object)row.Barcode ?? DBNull.Value);
+                        add("@pc", row.ProductCode);
+                        add("@pn", (object)row.ProductName ?? DBNull.Value);
+                        add("@wt", row.Weight);
+                        add("@tr", (object)row.TraceNumber ?? DBNull.Value);
+                        add("@pd", (object)row.ProducedDate ?? DBNull.Value);
+                        add("@cn", (object)row.CarcassNumber ?? DBNull.Value);
+                        add("@br", (object)(row.BranchId ?? 0));
+                        add("@pl", (object)row.PlantId ?? DBNull.Value);
+                        // 변환 전 대상의 가공구분은 원본 '자체생산'(ACC 변환대상 전부 자체생산). 실제 냉동변환은 냉동 버튼 때
+                        //   production_group='냉동변환'으로 바뀌며, 그걸로 하단 '완료' 판정이 맞아진다.
+                        add("@pg", "자체생산");
+                        add("@st", (object)row.StorageType ?? DBNull.Value);
+                        add("@sct", (object)row.StorageConversionType ?? DBNull.Value);
+                        add("@cs", (object)row.ConversionStatus ?? DBNull.Value);
+                        add("@crd", (object)row.ConversionRequestedDate ?? DBNull.Value);
+                        add("@bg", row.BGradeFlag);
+                        add("@pno", (object)row.ProductionNo ?? DBNull.Value);
+                        // 라벨 인쇄 필드 — ACC 스냅샷.
+                        add("@gl", (object)row.GradeLabel ?? DBNull.Value);
+                        add("@cno", (object)row.CarcassNo ?? DBNull.Value);
+                        add("@am", (object)row.AgeMonths ?? DBNull.Value);
+                        add("@prc", (object)row.ProductReportCode ?? DBNull.Value);
+                        add("@cplc", (object)row.CounterpartyLegacyCode ?? DBNull.Value);
+                        add("@rmr", (object)row.RawMeatRecordId ?? DBNull.Value);
+                        add("@exp", (object)_expClean ?? DBNull.Value);
+                        add("@gd", (object)row.Gender ?? DBNull.Value);
+                    }, tx);
+                    n++;
+                }
+                tx.Commit();
+            }
+            return n;
         }
 
         /// <summary>라벨 삭제 — 로컬 소프트삭제 + 새 ERP 전송.</summary>

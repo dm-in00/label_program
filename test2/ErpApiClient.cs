@@ -109,7 +109,8 @@ namespace label_program
                 ageMonths = req.AgeMonths,                      // prod_age
                 counterpartyCode = req.CounterpartyCode,        // co_code(농가 거래처코드)
                 carcassNo = req.CarcassNo,                       // prod_dnum(도체번호)
-                productionNo = req.ProductionNo                  // 가공번호(PC번호+생산일+순번) → production_no·source_item_id verbatim
+                productionNo = req.ProductionNo,                 // 가공번호(PC번호+생산일+순번) → production_no·source_item_id verbatim
+                productionGroup = req.ProductionGroup             // 가공구분(자체생산/냉동변환/제품변환/임가공) → production_group
             };
             var text = await PostAsync("/produce/label-device/issue", body);
             return JsonSerializer.Deserialize<IssueResultDto>(text, JsonOpts);
@@ -179,6 +180,15 @@ namespace label_program
             return parsed?.EcoCertifications ?? new List<EcoCertificationDto>();
         }
 
+        /// <summary>공동라벨(무항생/친환경 인증) 동기화 — 회사×농가×지점별 4값(인쇄용).</summary>
+        public static async Task<List<CommonLabelDto>> SyncCommonLabelsAsync(string comType)
+        {
+            var body = new { apiKey = ApiKey, companyId = ResolveCompanyId(comType) };
+            var text = await PostAsync("/produce/label-device/common-labels", body);
+            var parsed = JsonSerializer.Deserialize<CommonLabelsResponse>(text, JsonOpts);
+            return parsed?.CommonLabels ?? new List<CommonLabelDto>();
+        }
+
         /// <summary>생산예약(요청제품) 동기화 — 선택 생산일의 요청 부위+보관형태. 부위 버튼 '일반색' 대상에 합류.</summary>
         public static async Task<List<ReservationDto>> SyncReservationsAsync(string comType, string productionDate)
         {
@@ -197,6 +207,16 @@ namespace label_program
             return parsed?.BasicParts ?? new List<BasicPartDto>();
         }
 
+        /// <summary>마감 동기화 — posted 된 (지점·카테고리·일자) 목록. 켤 때 받아 로컬 적재→생산일별 차단 판정에 로컬 대조.
+        /// category 기본 "04"(원료육구입). branchId=라벨 PC 지점(meat.branch.id).</summary>
+        public static async Task<List<ClosingDto>> SyncClosingsAsync(string comType, int? branchId, string category = "04")
+        {
+            var body = new { apiKey = ApiKey, companyId = ResolveCompanyId(comType), branchId, category };
+            var text = await PostAsync("/produce/label-device/closings", body);
+            var parsed = JsonSerializer.Deserialize<ClosingsResponse>(text, JsonOpts);
+            return parsed?.Closings ?? new List<ClosingDto>();
+        }
+
         /// <summary>마스터(지점/작업장/도축장) 동기화 — new_erp 마스터 채움(인쇄/표시용 이름).</summary>
         public static async Task<MastersDto> SyncMastersAsync(string comType)
         {
@@ -205,11 +225,23 @@ namespace label_program
             return JsonSerializer.Deserialize<MastersDto>(text, JsonOpts) ?? new MastersDto();
         }
 
-        /// <summary>냉동전환 — 바코드로 대상 재고를 '냉동변환'으로. (레거시 mc_production_conversion 대체)</summary>
-        public static async Task<ConvertFrozenResultDto> ConvertFrozenAsync(string comType, string barcode)
+        /// <summary>냉동전환 — 바코드로 대상 재고를 '냉동변환'으로. productCode 지정 시 바코드는 그대로 두고
+        ///   product_code 만 그 값(같은 제품의 냉동 변형)으로 교체. (레거시 mc_production_conversion 대체)</summary>
+        public static async Task<ConvertFrozenResultDto> ConvertFrozenAsync(string comType, string barcode, string productCode = null)
         {
-            var body = new { apiKey = ApiKey, companyId = ResolveCompanyId(comType), barcode };
-            var text = await PostAsync("/produce/label-device/convert-frozen", body);
+            string text;
+            try
+            {
+                var body = new { apiKey = ApiKey, companyId = ResolveCompanyId(comType), barcode, productCode };
+                text = await PostAsync("/produce/label-device/convert-frozen", body);
+            }
+            catch (ErpApiException ex) when (ex.StatusCode == 400 && ex.ResponseBody != null && ex.ResponseBody.Contains("productCode"))
+            {
+                // ACC 가 아직 productCode 파라미터를 안 받는 배포 상태(whitelist 400) → productCode 빼고 바코드만으로 재시도.
+                //   ACC 에 productCode 수용 DTO 가 배포되면 위 경로(productCode 포함)가 그대로 동작한다. 배포 순서 의존 제거.
+                var body = new { apiKey = ApiKey, companyId = ResolveCompanyId(comType), barcode };
+                text = await PostAsync("/produce/label-device/convert-frozen", body);
+            }
             return JsonSerializer.Deserialize<ConvertFrozenResultDto>(text, JsonOpts);
         }
 
@@ -219,6 +251,26 @@ namespace label_program
             var body = new { apiKey = ApiKey, companyId = ResolveCompanyId(comType), barcode, deleteReason, issuedBy };
             var text = await PostAsync("/produce/label-device/delete", body);
             return JsonSerializer.Deserialize<DeleteResultDto>(text, JsonOpts);
+        }
+
+        /// <summary>
+        /// 변환대상 제품 동기화 — 그날 냉동변환/제품변환 대상(production_stock)을 PC 무관하게 받는다.
+        /// 다른 라벨기에서 찍은 제품도 로컬에 upsert 해 변환·인쇄할 수 있게 한다.
+        /// conversionType: "냉동변환"/"제품변환", conversionDate: 변환일 "yyyy-MM-dd".
+        /// </summary>
+        public static async Task<List<ConversionProductDto>> SyncConversionProductsAsync(
+            string comType, string conversionType, string conversionDate)
+        {
+            var body = new
+            {
+                apiKey = ApiKey,
+                companyId = ResolveCompanyId(comType),
+                conversionType,
+                conversionDate
+            };
+            var text = await PostAsync("/produce/label-device/conversion-products", body);
+            var parsed = JsonSerializer.Deserialize<ConversionProductsResponse>(text, JsonOpts);
+            return parsed?.ConversionProducts ?? new List<ConversionProductDto>();
         }
 
         private static async Task<string> PostAsync(string path, object body)
@@ -271,6 +323,7 @@ namespace label_program
         public string CounterpartyCode { get; set; }   // co_code(농가 거래처코드) → counterparty_legacy_code
         public string CarcassNo { get; set; }          // prod_dnum(도체번호) → carcass_no
         public string ProductionNo { get; set; }       // 가공번호 = PC번호+생산일(YYYYMMDD)+그날 발급순번(4자리) → production_no
+        public string ProductionGroup { get; set; }    // 가공구분: 자체생산/냉동변환/제품변환/임가공 (작업지시 종류, os_type 유래) → production_group
     }
 
     // ── 응답 DTO (camelCase JSON ↔ PascalCase, PropertyNameCaseInsensitive) ──
@@ -278,6 +331,42 @@ namespace label_program
     {
         public bool Success { get; set; }
         public List<WorkOrderDto> WorkOrders { get; set; }
+    }
+
+    internal class ConversionProductsResponse
+    {
+        public bool Success { get; set; }
+        public List<ConversionProductDto> ConversionProducts { get; set; }
+    }
+
+    /// <summary>변환대상 제품 1행 — ACC production_stock 에서 내려온 그날 변환 대상. 로컬 upsert 키=ErpStockItemId.</summary>
+    internal class ConversionProductDto
+    {
+        public long ErpStockItemId { get; set; }
+        public string Barcode { get; set; }
+        public string ProductCode { get; set; }
+        public string ProductName { get; set; }
+        public decimal Weight { get; set; }
+        public string TraceNumber { get; set; }
+        public string ProducedDate { get; set; }          // "yyyy-MM-dd"
+        public string CarcassNumber { get; set; }
+        public int? BranchId { get; set; }
+        public int? PlantId { get; set; }
+        public string StorageConversionType { get; set; }  // 냉동변환/제품변환
+        public string ConversionStatus { get; set; }
+        public string ConversionRequestedDate { get; set; }
+        public int BGradeFlag { get; set; }
+        public string ProductionNo { get; set; }
+        // 라벨 인쇄 필드(동기화분도 라벨에 비지 않게) — ACC production_stock 스냅샷.
+        public string GradeLabel { get; set; }
+        public string CarcassNo { get; set; }
+        public int? AgeMonths { get; set; }
+        public string ProductReportCode { get; set; }
+        public string CounterpartyLegacyCode { get; set; }
+        public int? RawMeatRecordId { get; set; }
+        public string StorageType { get; set; }
+        public string ExpiresAt { get; set; }               // "yyyy-MM-dd"
+        public string Gender { get; set; }                  // 거세/암/수 → 라벨 거세/암소/수소
     }
 
     internal class WorkOrderDto
@@ -290,6 +379,7 @@ namespace label_program
         public string Grade { get; set; }
         public string Gender { get; set; }
         public string FarmerName { get; set; }
+        public string FarmerAddress { get; set; }          // 농가 실주소(legacy ba_company.co_addr) → 라벨 입고업체주소
         public string BuyerCode { get; set; }              // ★ 바코드 co_code2 원천
         public string BuyerName { get; set; }
         public string CounterpartyCompanyId { get; set; }
@@ -382,6 +472,21 @@ namespace label_program
         public string CertNumber { get; set; }
         public string CertItem { get; set; }
     }
+    internal class CommonLabelsResponse
+    {
+        public bool Success { get; set; }
+        public List<CommonLabelDto> CommonLabels { get; set; } = new List<CommonLabelDto>();
+    }
+    // 공동라벨(무항생/친환경 인증) — 회사×농가(PartnerCompanyId)×지점(BranchId)별 4값.
+    internal class CommonLabelDto
+    {
+        public string PartnerCompanyId { get; set; }
+        public int BranchId { get; set; }
+        public string CertNumber { get; set; }   // 인증번호(category 1)
+        public string CertItem { get; set; }     // 인증품목(category 2)
+        public string ProducerName { get; set; } // 생산자(category 3)
+        public string Address { get; set; }      // 주소(category 4)
+    }
 
     internal class MastersDto
     {
@@ -454,6 +559,18 @@ namespace label_program
         public string Grade { get; set; }
         public string PartCode { get; set; }
         public string StorageType { get; set; } // chilled / frozen
+    }
+
+    internal class ClosingsResponse
+    {
+        public bool Success { get; set; }
+        public List<ClosingDto> Closings { get; set; } = new List<ClosingDto>();
+    }
+    internal class ClosingDto
+    {
+        public string Category { get; set; }      // "04" 등
+        public int? BranchId { get; set; }         // meat.branch.id
+        public string ClosingDate { get; set; }    // "yyyy-MM-dd"
     }
 
     internal class ConvertFrozenResultDto

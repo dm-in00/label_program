@@ -114,21 +114,40 @@ public class PrintExample : Form
             //   제품명=primary_label_product_name, 도체번호=carcass_no, 품목보고번호=product_report_code_snapshot(스냅샷).
             string _co = ErpApiClient.ResolveCompanyId(GlobalVariables.com_type);
             string selectQuery = $" SELECT COALESCE(pt.primary_label_product_name,'') AS pro_labelname01, COALESCE(p.grade_label,'') AS pc_name, ";
-            selectQuery += $" DATE_FORMAT(p.produced_date,'%Y%m%d') AS prod_date, DATE_FORMAT(p.expires_at,'%Y%m%d') AS prod_period, ";
-            selectQuery += $" CASE WHEN p.storage_type='frozen' THEN '02' ELSE '01' END AS cu_code, COALESCE(pt.storage_method,'') AS cu_name, ";
+            // expires_at/produced_date 가 NULL 이면 DATE_FORMAT 도 NULL → reader.GetString 이 SqlNullValueException.
+            //   COALESCE(...,'') 로 빈문자 보장(미변환/미동기화 항목에서 인쇄 크래시 방지).
+            selectQuery += $" COALESCE(DATE_FORMAT(p.produced_date,'%Y%m%d'),'') AS prod_date, COALESCE(DATE_FORMAT(p.expires_at,'%Y%m%d'),'') AS prod_period, ";
+            // 보관방법 — 신 ERP 제품마스터(pt.storage_method)는 전 품목 비어 있어 라벨이 빈칸이 됐다.
+            //   보관방법은 storage_type(냉장/냉동/실온)으로 정해지는 고정 문구(레거시 mc_custody 01/02/03)이므로
+            //   storage_type 기준으로 직접 찍는다. pt.storage_method 가 채워져 있으면(향후 제품별 지정) 그 값을 우선.
+            selectQuery += $" CASE WHEN p.storage_type='frozen' THEN '02' WHEN p.storage_type='ambient' THEN '03' ELSE '01' END AS cu_code, ";
+            selectQuery += $" COALESCE(NULLIF(pt.storage_method,''), CASE WHEN p.storage_type='frozen' THEN '-18℃이하 냉동보관' WHEN p.storage_type='ambient' THEN '실온보관' ELSE '-2℃~10℃이하 냉장보관' END) AS cu_name, ";
             selectQuery += $" CAST(p.weight AS CHAR) AS prod_weight, COALESCE(CAST(rn.mm_no AS CHAR),'') AS mm_no, COALESCE(p.trace_number,'') AS prod_inum, ";
             selectQuery += $" COALESCE(p.carcass_no,'') AS prod_dnum, CAST(COALESCE(p.age_months,0) AS CHAR) AS prod_age, ";
-            selectQuery += $" COALESCE(p.product_report_code_snapshot,'') AS pro_label_code, COALESCE(p.part_name,'') AS md_name, ";
+            selectQuery += $" COALESCE(p.product_report_code_snapshot,'') AS pro_label_code, COALESCE(p.part_name,'') AS md_name, COALESCE(NULLIF(p.gender,''), d.gender, '') AS os_gender, "; // 성별: 동기화분은 재고 gender 우선, 없으면 원천 detail
             selectQuery += $" '' AS pa_code, CASE WHEN p.storage_type='frozen' THEN '냉동' ELSE '냉장' END AS pa_name, ";
-            selectQuery += $" COALESCE(p.counterparty_legacy_code,'') AS co_name, COALESCE(p.counterparty_legacy_code,'') AS co_code, '' AS co_addr, ";
-            selectQuery += $" p.barcode AS prod_id, DATE_FORMAT(p.produced_date,'%Y%m%d') AS prod_expiration_date, ";
-            selectQuery += $" COALESCE(p.meat_color_grade,'') AS os_meatcolor, '' AS prod_cc_name, COALESCE(p.texture_grade,'') AS os_texture, ";
+            // 입고사육업체(농가) — 농가명=farmer_name(동기화됨, 과거 코드 오사용 교정). 주소=로컬 ba_company.co_addr 를
+            //   거래처코드(counterparty_legacy_code=co_code)로 조인(acc 불필요). ba_company 없으면 서버 동기화분(farmer_address) 폴백.
+            selectQuery += $" COALESCE(NULLIF(d.farmer_name,''), NULLIF(bc_local.co_name,''), p.counterparty_legacy_code, '') AS co_name, COALESCE(p.counterparty_legacy_code,'') AS co_code, COALESCE(NULLIF(bc_local.co_addr,''), d.farmer_address, '') AS co_addr, ";
+            selectQuery += $" p.barcode AS prod_id, COALESCE(DATE_FORMAT(p.produced_date,'%Y%m%d'),'') AS prod_expiration_date, ";
+            selectQuery += $" COALESCE(p.meat_color_grade,'') AS os_meatcolor, COALESCE(p.yield_grade,'') AS prod_cc_name, COALESCE(p.texture_grade,'') AS os_texture, "; // prod_cc_name=육량등급(A/B/C)
             selectQuery += $" COALESCE(CAST(p.branch_id AS CHAR),'') AS prod_area, COALESCE(d.slaughter_house,'') AS bu_name, ";
-            selectQuery += $" CAST(COALESCE(d.is_eco_friendly,0) AS CHAR) AS is_eco ";
+            selectQuery += $" CAST(COALESCE(d.is_eco_friendly,0) AS CHAR) AS is_eco, ";
+            // 공동라벨(무항생/친환경 인증) — 농가(counterparty_legacy_code)+지점(branch_id)으로 조견표 조인(아래 common_label_resolved).
+            //   레거시 ba_company.lb_code1~4 + mc_label 대체. category 1=인증번호/2=품목/3=생산자/4=주소.
+            selectQuery += $" COALESCE(cl.cert_number,'') AS cl_cert_number, COALESCE(cl.cert_item,'') AS cl_cert_item, COALESCE(cl.producer_name,'') AS cl_producer, COALESCE(cl.address,'') AS cl_address ";
             selectQuery += $" FROM production_stock p ";
             selectQuery += $" LEFT JOIN product_type pt ON pt.company_id=p.company_id AND pt.product_type_code=p.product_code ";
             selectQuery += $" LEFT JOIN production_order_detail d ON d.id = p.raw_meat_record_id ";
             selectQuery += $" LEFT JOIN production_report_number rn ON rn.company_id=p.company_id AND rn.product_code=p.product_code AND (rn.plant_id=p.plant_id OR rn.plant_id IS NULL) ";
+            // 농가 실주소 — 레거시 ba_company(로컬 보유)를 거래처코드로 조인(acc 불필요).
+            selectQuery += $" LEFT JOIN ba_company bc_local ON bc_local.co_code = p.counterparty_legacy_code ";
+            // 공동라벨 조견표(SyncCommonLabelsAsync 가 적재) — 농가×지점으로 그 개체의 무항생 인증 4값을 가져온다.
+            //   조인키=발행시점 스냅샷 농가코드(counterparty_legacy_code). 레거시도 발행시점 ba_company.lb_code 를 찍었고,
+            //   라벨은 "생산 당시의 농가"를 반영해야 하므로 스냅샷을 정본으로 둔다. 전체 99.2%가 현재 농가코드와 동일.
+            //   ~0.8%는 발행 후 detail 농가코드가 재매핑돼 스냅샷과 달라진 건(그 경우 공란 또는 스냅샷 농가 기준으로 출력).
+            //   정본을 현재코드(counterparty_company_id)로 바꾸려면 그 값을 로컬에 실어와 조인해야 함(동기화분은 detail 없음 → 스냅샷 폴백 불가피).
+            selectQuery += $" LEFT JOIN common_label_resolved cl ON cl.company_id=p.company_id AND cl.partner_company_id=p.counterparty_legacy_code AND cl.branch_id=p.branch_id ";
             selectQuery += $" WHERE p.company_id='{_co}' AND p.barcode = '{prod_barcode}' ";
 
             MySqlCommand selectCommand = new MySqlCommand(selectQuery, mysqlConnection);
@@ -210,42 +229,40 @@ public class PrintExample : Form
                     set_text[11] = reader.GetString("prod_inum"); //개체식별번호
                     prod_inum = reader.GetString("prod_inum");
 
-                    // new_erp: 친환경/무항생 작업지시(is_eco)면 회사×도축장 무항생 인증을 조회해 인쇄.
-                    //   레거시 ba_company⨝mc_label(거래처별) 대체 — 인증은 회사가 도축장별로 등록(별도 테이블).
-                    if (label_type == "2" && reader.GetString("is_eco") == "1")
+                    // new_erp: 친환경=무항. 무항 라벨(label_type=="2") 이면 공동라벨 조견표(농가×지점)에서
+                    //   무항생 인증 4값을 찍는다. 레거시 ba_company.lb_code1~4 + mc_label 대체.
+                    //   (기존 production_eco_certification/도축장 매칭·is_eco 게이트 폐기: 인증은 농가×지점별로 등록되고,
+                    //    production_eco_certification 은 비어 있어 전부 공란이었다. 농가코드+지점은 위 SELECT 조인으로 해결.)
+                    if (label_type == "2")
                     {
-                        var _ecoRepo = new NewErpRepository(ConnectionHelper.GetConnectionString("local"), GlobalVariables.com_type);
-                        var _eco = _ecoRepo.ResolveEcoCertification(reader.GetString("bu_name")); // 도축장명으로 매칭(없으면 회사 공통)
-                        if (_eco != null)
-                        {
-                            set_text[12] = _eco.CertNumber ?? "";   //무항생 인증번호
-                            set_text[13] = _eco.CertItem ?? "";     //무항생 인증품목
-                            set_text[15] = _eco.ProducerName ?? ""; //무항생 생산자
-                            set_text[16] = _eco.Address ?? "";      //무항생 주소
-                        }
+                        set_text[12] = reader.GetString("cl_cert_number"); //무항생 인증번호(category 1)
+                        set_text[13] = reader.GetString("cl_cert_item");   //무항생 인증품목(category 2)
+                        set_text[15] = reader.GetString("cl_producer");    //무항생 생산자(category 3)
+                        set_text[16] = reader.GetString("cl_address");     //무항생 주소(category 4)
                     }
 
                     set_text[17] = reader.GetString("prod_dnum"); //도체번호
                     set_text[18] = reader.GetString("prod_id").Remove(0, reader.GetString("prod_id").Length - 4);//가공번호 그냥 숫자
                     set_text[19] = reader.GetString("pro_label_code"); //품목보고번호
                     set_text[20] = reader.GetString("pa_name");//냉장 냉동 구분
-                    set_text[21] = reader.GetString("md_name").Replace("한우", ""); //성별 한우라는 글씨 제거
+                    // 성별 — 작업지시 detail.gender(거세/암/거/수)를 라벨 표기(거세/암소/수소)로. 과거 md_name(부위명) 오사용 교정.
+                    string _gender = reader.GetString("os_gender").Trim();
+                    set_text[21] = _gender.StartsWith("거") ? "거세" : (_gender.StartsWith("암") ? "암소" : (_gender.StartsWith("수") ? "수소" : _gender));
                     set_text[22] = "";
                     set_text[23] = "";
                     set_text[24] = "";
                     set_text[25] = "";
                     set_text[26] = "";
 
-                    if (reader.GetString("prod_area") == "3")
+                    // 판매원 = 회사(com_type) HQ 주소 — 생산지점(prod_area)과 무관하게 항상 표기.
+                    //   과거 prod_area=="3" 게이트는 신ERP 지점번호(영천=1/청주=2)와 안 맞아 판매원이 빈칸으로 빠졌다.
+                    if (GlobalVariables.com_type == "2")
                     {
-                        if (GlobalVariables.com_type == "2")
-                        {
-                            set_text[27] = "판매원:주식회사 품 대구경상북도 영천시 동강포길 29-5";
-                        }
-                        else
-                        {
-                            set_text[27] = "판매원:농업회사법인 품 주식회사 대구 동구 동촌로 289 대왕빌딩 4층";
-                        }
+                        set_text[27] = "판매원:주식회사 품 경상북도 영천시 동강포길 29-5";
+                    }
+                    else
+                    {
+                        set_text[27] = "판매원:농업회사법인 품 주식회사 대구 동구 동촌로 289 대왕빌딩 4층";
                     }
                     set_text[28] = "";
                     set_text[29] = "";

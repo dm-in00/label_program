@@ -37,6 +37,23 @@ namespace label_program
             Application.EnableVisualStyles();
             Application.SetCompatibleTextRenderingDefault(false);
 
+            // 작업 디렉터리를 exe 폴더로 고정 — 바탕화면 바로가기로 실행하면 '시작 위치'가 비어 CWD 가 System32 등이 되고,
+            //   상대경로(log.txt 등) 접근·일부 네이티브 DLL 로딩이 어긋나 '켜지자마자 꺼짐'이 날 수 있다. 어떻게 실행하든 동일하게.
+            try { System.IO.Directory.SetCurrentDirectory(AppDomain.CurrentDomain.BaseDirectory); } catch { }
+
+            // 전역 미처리 예외를 log.txt 로 남긴다 — 바로가기 실행 시 조용히 꺼지면 원인을 파일로 확인할 수 있게.
+            void LogFatal(string where, Exception ex)
+            {
+                try
+                {
+                    string _lp = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "log.txt");
+                    File.AppendAllText(_lp, $"[{DateTime.Now:yyyy-MM-dd HH:mm:ss}] 치명오류({where}): {ex}\r\n");
+                }
+                catch { }
+            }
+            AppDomain.CurrentDomain.UnhandledException += (s, ev) => LogFatal("AppDomain", ev.ExceptionObject as Exception ?? new Exception("unknown"));
+            Application.ThreadException += (s, ev) => LogFatal("UI", ev.Exception);
+
             // 시작 단계 로그 — 로딩이 멈추는 지점을 log.txt(실행폴더)에서 확인할 수 있게 한다.
             void StartupLog(string msg)
             {

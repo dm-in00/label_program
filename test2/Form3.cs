@@ -186,7 +186,9 @@ namespace label_program
                     sql += $" COALESCE(NULLIF(o.buyer_code,''), d.counterparty_company_id) AS co_code, d.farmer_name AS co_name, ";
                     sql += $" d.product_name AS md_name, d.gender AS gender, d.grade AS pc_name, d.marbling AS marbling, ";
                     sql += $" d.cold_weight AS os_coldweight, d.carcass_number AS os_dnum, ";
-                    sql += $" CASE WHEN d.is_eco_friendly=1 THEN '2' ELSE '1' END AS os_eco_type, ";
+                    // 무항/일반 판정 정본 = 재고 label_type_snapshot(레거시 mc_production.prod_labelname 이관). 개체(trace)의 재고 중
+                    //   label_type_snapshot='무항' 이 하나라도 있으면 무항(2). d.is_eco_friendly 는 대부분 비어 신뢰불가라 폴백으로만 둔다.
+                    sql += $" CASE WHEN EXISTS (SELECT 1 FROM production_stock ps WHERE ps.company_id=d.company_id AND ps.trace_number=d.trace_number AND ps.label_type_snapshot='무항' AND ps.delete_flag=0) OR d.is_eco_friendly=1 THEN '2' ELSE '1' END AS os_eco_type, ";
                     sql += $" '' AS md_code, d.grade AS pc_code, "; // pc_code=등급 → 제품버튼 필터(부위는 화면 버튼으로 선택)
                     sql += $" o.branch_id AS branch_id "; // 도체 지점 → 기본생산/예약 회색 판정용
                     sql += $" FROM production_order o JOIN production_order_detail d ON d.id = o.id ";
@@ -229,17 +231,13 @@ namespace label_program
                         lvi.Text = (i + 1).ToString();
                         lvi.UseItemStyleForSubItems = false;
 
-                        if (ds.Tables[0].Rows[i]["om_method"].ToString() == "1")
-                        {
-                            lvi.SubItems.Add("자체생산");
-                        }
-                        else if (ds.Tables[0].Rows[i]["om_method"].ToString() == "2")
+                        // 생산구분 라벨 — 임가공(om_method=2)을 먼저 가르고, 나머지는 os_conversion(2 냉동변환/3 제품변환/그 외 자체생산)으로.
+                        //   ⚠️ 기존 버그: om_method=='1'(=임가공 아닌 전부)을 맨 앞에서 '자체생산'으로 잡아, 냉동변환/제품변환이
+                        //      전부 '자체생산'으로 찍혔다 → 클릭 시 os_type=1 로 오판정되어 냉동변환 하단목록이 빔.
+                        //      상단 개수 버튼 로직(om_method==2 먼저, 그다음 os_conversion)과 순서를 일치시킨다.
+                        if (ds.Tables[0].Rows[i]["om_method"].ToString() == "2")
                         {
                             lvi.SubItems.Add("임가공");
-                        }
-                        else if (ds.Tables[0].Rows[i]["os_conversion"].ToString() == "1")
-                        {
-                            lvi.SubItems.Add("자체생산");
                         }
                         else if (ds.Tables[0].Rows[i]["os_conversion"].ToString() == "2")
                         {
@@ -249,13 +247,9 @@ namespace label_program
                         {
                             lvi.SubItems.Add("제품변환");
                         }
-                        else if (ds.Tables[0].Rows[i]["om_method"].ToString() == "4")
-                        {
-                            lvi.SubItems.Add("임가공");
-                        }
                         else
                         {
-                            lvi.SubItems.Add("");
+                            lvi.SubItems.Add("자체생산");
                         }
 
                         lvi.SubItems.Add(ds.Tables[0].Rows[i]["os_expiration_date"].ToString());

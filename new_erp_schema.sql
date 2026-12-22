@@ -32,7 +32,7 @@ CREATE TABLE IF NOT EXISTS branch (
   created_at            DATETIME      NULL,
   updated_at            DATETIME      NULL,
   PRIMARY KEY (id)
-) ENGINE=InnoDB;
+) ENGINE=InnoDB DEFAULT CHARSET=utf8 COLLATE=utf8_general_ci;
 
 CREATE TABLE IF NOT EXISTS plant (
   id              INT           NOT NULL,
@@ -47,7 +47,7 @@ CREATE TABLE IF NOT EXISTS plant (
   updated_at      DATETIME      NULL,
   PRIMARY KEY (id),
   KEY idx_plant_company_branch (company_id, branch_id)
-) ENGINE=InnoDB;
+) ENGINE=InnoDB DEFAULT CHARSET=utf8 COLLATE=utf8_general_ci;
 
 CREATE TABLE IF NOT EXISTS slaughter_house (
   id              INT           NOT NULL,
@@ -60,7 +60,7 @@ CREATE TABLE IF NOT EXISTS slaughter_house (
   created_at      DATETIME      NULL,
   updated_at      DATETIME      NULL,
   PRIMARY KEY (id)
-) ENGINE=InnoDB;
+) ENGINE=InnoDB DEFAULT CHARSET=utf8 COLLATE=utf8_general_ci;
 
 -- ---------------------------------------------------------------------
 -- 제품(부위/상세) 마스터 — ERP 에서 동기화 (발급 제품 선택 원천)
@@ -89,7 +89,7 @@ CREATE TABLE IF NOT EXISTS product_part (
   PRIMARY KEY (id),
   UNIQUE KEY uq_product_part_company_code (company_id, part_code),
   UNIQUE KEY uq_product_part_company_name (company_id, part_name)
-) ENGINE=InnoDB;
+) ENGINE=InnoDB DEFAULT CHARSET=utf8 COLLATE=utf8_general_ci;
 
 CREATE TABLE IF NOT EXISTS product_type (
   id                             BIGINT        NOT NULL,
@@ -131,7 +131,7 @@ CREATE TABLE IF NOT EXISTS product_type (
   PRIMARY KEY (id),
   UNIQUE KEY uq_product_type_company_code (company_id, product_type_code),
   KEY idx_product_type_part (part_id)
-) ENGINE=InnoDB;
+) ENGINE=InnoDB DEFAULT CHARSET=utf8 COLLATE=utf8_general_ci;
 
 -- 기본생산 부위 스펙(회사×지점×등급의 '생산할 부위' + 기본 보관형태) — ERP product_basic_list 미러.
 --   라벨 PC 가 부위 버튼을 지점×등급 스펙과 대조해 '스펙에 없거나 보관형태가 다른' 부위를 회색 처리한다.
@@ -145,7 +145,7 @@ CREATE TABLE IF NOT EXISTS product_basic_list (
   storage_type  VARCHAR(20)   NOT NULL,       -- chilled / frozen
   PRIMARY KEY (id),
   KEY idx_basic_list_lookup (company_id, grade, branch_id, part_code)
-) ENGINE=InnoDB;
+) ENGINE=InnoDB DEFAULT CHARSET=utf8 COLLATE=utf8_general_ci;
 
 -- 생산예약(요청제품, 회사×지점×등급×생산일의 요청 부위+보관형태) — ERP production_reservation 미러.
 --   라벨 PC 가 부위 버튼 색을 정할 때 '기본생산 스펙 ∪ 예약'을 일반색 대상으로 삼는다(예약된 보관형태도 일반색).
@@ -160,7 +160,20 @@ CREATE TABLE IF NOT EXISTS production_reservation (
   storage_type    VARCHAR(20)   NOT NULL,      -- chilled / frozen
   PRIMARY KEY (id),
   KEY idx_reservation_lookup (company_id, production_date, grade, branch_id, part_code)
-) ENGINE=InnoDB;
+) ENGINE=InnoDB DEFAULT CHARSET=utf8 COLLATE=utf8_general_ci;
+
+-- 마감(posted) 캐시 — ERP closing_run 의 posted (지점·카테고리·일자)를 켤 때 받아 적재.
+--   생산일별 발급/삭제 차단 판정에 로컬로 대조한다(레거시 ba_dailyend da_cate 대체, 실시간 조회 안 함).
+--   회사×카테고리 범위를 삭제 후 재삽입(동기화). branch_id 는 라벨 PC 지점(meat.branch.id).
+CREATE TABLE IF NOT EXISTS production_closing (
+  id           BIGINT        NOT NULL AUTO_INCREMENT,
+  company_id   VARCHAR(36)   NOT NULL,
+  branch_id    INT           NULL,
+  category     VARCHAR(2)    NOT NULL,       -- 04 원료육구입 등(ERP closing_run.category 와 1:1)
+  closing_date DATE          NOT NULL,
+  PRIMARY KEY (id),
+  KEY idx_closing_lookup (company_id, category, closing_date)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8 COLLATE=utf8_general_ci;
 
 -- 품목보고번호(제품×가공장) — ERP 에서 동기화. 발급 시 (product_code, plant_id)로 조회.
 CREATE TABLE IF NOT EXISTS production_report_number (
@@ -175,7 +188,7 @@ CREATE TABLE IF NOT EXISTS production_report_number (
   updated_at    DATETIME      NULL,
   PRIMARY KEY (id),
   KEY idx_report_number_lookup (company_id, product_code, plant_id)
-) ENGINE=InnoDB;
+) ENGINE=InnoDB DEFAULT CHARSET=utf8 COLLATE=utf8_general_ci;
 
 -- 무항생·친환경 인증(레거시 ba_company⨝mc_label). 회사×도축장별. 인쇄 시 도축장명으로 매칭.
 CREATE TABLE IF NOT EXISTS production_eco_certification (
@@ -191,7 +204,7 @@ CREATE TABLE IF NOT EXISTS production_eco_certification (
   updated_at           DATETIME      NULL,
   PRIMARY KEY (id),
   KEY idx_eco_cert_lookup (company_id, slaughter_house_name)
-) ENGINE=InnoDB;
+) ENGINE=InnoDB DEFAULT CHARSET=utf8 COLLATE=utf8_general_ci;
 
 -- ---------------------------------------------------------------------
 -- 작업지시(원육 1두 = detail, 헤더 = order 1:1) — ERP 에서 동기화
@@ -216,6 +229,7 @@ CREATE TABLE IF NOT EXISTS production_order_detail (
   label_printed           TINYINT(1)    NULL,
   memo                    TEXT          NULL,
   farmer_name             VARCHAR(200)  NULL,
+  farmer_address          VARCHAR(300)  NULL,          -- 로컬 전용: 농가 실주소(legacy ba_company.co_addr 보강) — 라벨 입고업체주소
   carcass_number          VARCHAR(50)   NULL,
   live_weight             DECIMAL(10,2) NULL,
   marbling                VARCHAR(20)   NULL,
@@ -246,7 +260,7 @@ CREATE TABLE IF NOT EXISTS production_order_detail (
   updated_at              DATETIME      NULL,
   PRIMARY KEY (id),
   KEY idx_pod_company_trace (company_id, trace_number)
-) ENGINE=InnoDB;
+) ENGINE=InnoDB DEFAULT CHARSET=utf8 COLLATE=utf8_general_ci;
 
 CREATE TABLE IF NOT EXISTS production_order (
   id                 INT           NOT NULL,  -- = production_order_detail.id (1:1)
@@ -266,7 +280,7 @@ CREATE TABLE IF NOT EXISTS production_order (
   updated_at         DATETIME      NULL,
   PRIMARY KEY (id),
   KEY idx_po_date_branch (production_date, branch_id)
-) ENGINE=InnoDB;
+) ENGINE=InnoDB DEFAULT CHARSET=utf8 COLLATE=utf8_general_ci;
 
 -- ---------------------------------------------------------------------
 -- 생산재고 / 라벨 / 원가 — 라벨 발급이 생성(오프라인 → 동기화)
@@ -371,7 +385,7 @@ CREATE TABLE IF NOT EXISTS production_stock (
   KEY idx_stock_sync (sync_status),
   KEY idx_stock_raw_meat (company_id, raw_meat_record_id),
   KEY idx_stock_erp (erp_stock_item_id)
-) ENGINE=InnoDB;
+) ENGINE=InnoDB DEFAULT CHARSET=utf8 COLLATE=utf8_general_ci;
 
 CREATE TABLE IF NOT EXISTS production_label (
   id                   BIGINT        NOT NULL AUTO_INCREMENT,
@@ -407,7 +421,7 @@ CREATE TABLE IF NOT EXISTS production_label (
   KEY idx_label_stock (stock_item_id),
   KEY idx_label_barcode (company_id, barcode),
   KEY idx_label_sync (sync_status)
-) ENGINE=InnoDB;
+) ENGINE=InnoDB DEFAULT CHARSET=utf8 COLLATE=utf8_general_ci;
 
 CREATE TABLE IF NOT EXISTS production_stock_cost (
   id                   BIGINT        NOT NULL AUTO_INCREMENT,
@@ -419,7 +433,7 @@ CREATE TABLE IF NOT EXISTS production_stock_cost (
   updated_at           DATETIME      NULL,
   PRIMARY KEY (id),
   UNIQUE KEY uq_stock_cost (company_id, stock_item_id)
-) ENGINE=InnoDB;
+) ENGINE=InnoDB DEFAULT CHARSET=utf8 COLLATE=utf8_general_ci;
 
 -- =====================================================================
 -- 참고

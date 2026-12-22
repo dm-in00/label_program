@@ -79,6 +79,8 @@ namespace label_program
         string prod_id_set = "";
 
         string os_type = "";
+        // 냉동변환 변환대상 ACC 동기화를 마친 날짜(yyyy-MM-dd). 같은 날짜 재클릭 시 재동기화를 건너뛰어(로컬 조회만) 속도 확보.
+        private string _lastConvSyncDate = "";
         private static StringBuilder buffer = new StringBuilder();
         private System.Windows.Forms.ImageList dummyImageList;
 
@@ -97,6 +99,9 @@ namespace label_program
         private DateTime lastScaleReceivedTime = DateTime.Now;
         private System.Windows.Forms.Timer scaleWatchTimer;
         private bool isReconnectingScale = false;
+        // 종료 중 플래그 — 백그라운드 시리얼 수신 스레드가 폼 Invoke 하기 전에 바로 빠져나가게 해
+        //   '삭제된 개체(Form1) 접근'(ObjectDisposedException)과 Close()-Invoke 데드락(멈춤)을 막는다. volatile=스레드 간 가시성.
+        private volatile bool _appClosing = false;
 
         public Form1()
         {
@@ -235,6 +240,8 @@ namespace label_program
             // 폼에 이벤트 핸들러 추가
             this.Load += Form1_Load;
             this.MouseMove += Form1_MouseMove;
+            // 창 [X]/닫기 로 종료해도 타이머·시리얼을 먼저 정리해 멈춤/ObjectDisposedException 방지(종료 버튼과 동일 정리).
+            this.FormClosing += Form1_FormClosing;
 
             // TextBox에 Leave 이벤트 핸들러 등록
             //textBox13.Leave += TextBox_Leave;
@@ -621,17 +628,25 @@ namespace label_program
 
         private void SerialPort_DataReceived(object sender, SerialDataReceivedEventArgs e)
         {
+            // 종료 중이거나 폼이 이미 사라졌으면 즉시 반환 — 뒤의 form.Invoke 가 disposed Form1 을 건드리거나
+            //   종료 중 Close() 와 데드락(멈춤) 나는 것을 원천 차단한다.
+            if (_appClosing || IsDisposed || Disposing || !IsHandleCreated) return;
             try
             {
                 DataReceivedHandler(this, sender, e);
             }
             catch (Exception ex)
             {
-                Invoke((MethodInvoker)delegate
+                if (_appClosing || IsDisposed || Disposing || !IsHandleCreated) return;
+                try
                 {
-                    textBox13.Text = "0.00";
-                    textBox14.Text = "0.00";
-                });
+                    Invoke((MethodInvoker)delegate
+                    {
+                        textBox13.Text = "0.00";
+                        textBox14.Text = "0.00";
+                    });
+                }
+                catch { /* 종료 레이스: 폼이 그 사이 닫힘 — 무시 */ }
 
                 WriteLog(logFilePath, $"[{DateTime.Now}] 저울 오류 1 : {ex}");
             }
@@ -702,7 +717,7 @@ namespace label_program
                              "COALESCE(NULLIF(s.production_no,''), CONCAT(@pcno, DATE_FORMAT(s.produced_date,'%Y%m%d'), " +
                              " LPAD((select count(*) from production_stock x where x.company_id=s.company_id and x.produced_date=s.produced_date and x.delete_flag=0 and x.id<=s.id),4,'0'))) as proc_no, " +
                              "s.barcode, s.product_code, s.product_name, s.weight, s.trace_number, " +
-                             "s.production_group, s.b_grade_flag, " +
+                             "s.production_group, s.b_grade_flag, s.storage_type, " +
                              // 품목명: production_stock.product_name 은 비어있으므로 제품마스터(product_type.name)에서 조회해 목록 [3]에 노출.
                              "(select pt.name from product_type pt where pt.company_id=s.company_id and pt.product_type_code=s.product_code limit 1) as pt_name, " +
                              // 농가명: production_stock 자체엔 없으므로 개체번호(trace)로 작업지시 상세에서 조회해 목록 [5]에 노출.
@@ -710,9 +725,18 @@ namespace label_program
                              "from production_stock s " +
                              "where s.company_id=@co and s.delete_flag=0 and s.trace_number=@prod_inum ";
 
-                if (os_type == "2" || os_type == "3")
+                if (os_type == "2")
                 {
-                    sql += "and s.production_group='냉동변환' and s.produced_date=@om_date ";
+                    // 냉동변환: 변환대상 표식 storage_conversion_type='냉동변환'으로 조회한다. 변환 전 대상은
+                    //   production_group='자체생산'(원본)이라 production_group 로 거르면 대상이 안 뜬다. 변환 완료 여부
+                    //   (production_group='냉동변환')는 아래 '완료' 표시로 구분. 날짜축=변환일(없으면 produced_date 폴백).
+                    sql += "and s.storage_conversion_type='냉동변환' and (s.conversion_requested_date=@om_date or (s.conversion_requested_date is null and s.produced_date=@om_date)) ";
+                }
+                else if (os_type == "3")
+                {
+                    // 제품변환: 하단에 제품변환 생성분을 보여준다(과거 '냉동변환'으로 잘못 필터해 제품변환 산출물·부산물이
+                    //   안 뜨던 버그 수정). 발행 시 production_group='제품변환'(os_type=3)으로 저장되는 것과 일치.
+                    sql += "and s.production_group='제품변환' and s.produced_date=@om_date ";
                 }
                 else
                 {
@@ -727,6 +751,15 @@ namespace label_program
                 adpt.SelectCommand.Parameters.AddWithValue("@pcno", pc_no); // 가공번호 PC번호 접두
 
                 adpt.Fill(ds, "test1");
+
+                // [임시진단] 냉동변환 하단 목록 디버그 — 런타임 파라미터와 조회 건수 기록. 원인 확정 후 제거.
+                try
+                {
+                    string _dbgPath = System.IO.Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "list_view_debug.log");
+                    System.IO.File.AppendAllText(_dbgPath,
+                        $"[{DateTime.Now:yyyy-MM-dd HH:mm:ss}] os_type={os_type} co={ErpApiClient.ResolveCompanyId(GlobalVariables.com_type)} prod_inum=[{prod_inum}] om_date={NewErpRepository.ToIsoDate(om_date)} rows={ds.Tables[0].Rows.Count}\r\n");
+                }
+                catch { }
 
                 for (int i = 0; i < ds.Tables[0].Rows.Count; i++)
                 {
@@ -745,7 +778,9 @@ namespace label_program
                     lvi.SubItems.Add(result);                                                 // [6]
                     lvi.SubItems.Add(ds.Tables[0].Rows[i]["trace_number"].ToString());       // [7] 개체번호
 
-                    if (os_type == "2" && ds.Tables[0].Rows[i]["production_group"].ToString() == "냉동변환")
+                    // "완료"는 실제 냉동 변환된 것(storage_type='frozen')만 — production_group='냉동변환'은 요청(대상)에도
+                    //   붙어 목록 전체가 완료로 뜨던 버그. 냉동으로 바뀐 재고만 완료로 표시.
+                    if (os_type == "2" && ds.Tables[0].Rows[i]["storage_type"].ToString() == "frozen")
                     {
                         lvi.SubItems.Add("완료");
                     }
@@ -942,10 +977,39 @@ namespace label_program
                 os_type = "1";
             }
 
+            // [임시진단] 클릭 경로 추적 — 어디까지 도달하는지 click_debug.log 에 기록. 원인 확정 후 제거.
+            Action<string> _clk = _m => { try { System.IO.File.AppendAllText(
+                System.IO.Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "click_debug.log"),
+                $"[{DateTime.Now:yyyy-MM-dd HH:mm:ss}] {_m}\r\n"); } catch { } };
+            _clk($"CLICK value1=[{value1}] value3=[{value3}] os_type={os_type}");
+
             if (os_type == "2")
             {
+                // 냉동변환 대상 제품을 ACC에서 받아 로컬에 upsert — 다른 라벨기에서 찍은 제품도 뜨게(그 PC 로컬엔 없으므로).
+                //   변환일(=화면 날짜)로 조회. 실패해도 발행을 막지 않도록 격리(로컬에 있던 분만 뜸).
+                try
+                {
+                    string _convDate = NewErpRepository.ToIsoDate(dateTimePicker1.Value.ToString("yyyyMMdd"));
+                    // 같은 날짜는 이미 로컬에 받아놨으므로 재동기화 생략(매 클릭 전체 재다운로드/재upsert 가 느림의 원인).
+                    //   → 그 날짜 첫 클릭만 1회 동기화, 이후 클릭은 로컬 조회만 = 즉시.
+                    if (_convDate != _lastConvSyncDate)
+                    {
+                        _clk("before-sync");
+                        var _convRepo = new NewErpRepository(ConnectionHelper.GetConnectionString("local"), GlobalVariables.com_type);
+                        // UI 스레드에서 async 를 .GetResult() 로 직접 블로킹하면 내부 await(UI 컨텍스트 복귀)가 교착될 수 있어
+                        //   스레드풀로 오프로드(냉동전환 ConvertFrozenAsync 의 Task.Run 패턴과 동일). 교착 방지.
+                        System.Threading.Tasks.Task.Run(() => _convRepo.SyncConversionProductsAsync("냉동변환", _convDate)).GetAwaiter().GetResult();
+                        _lastConvSyncDate = _convDate;
+                        _clk("after-sync-ok");
+                    }
+                    else { _clk("sync-skip(cached)"); }
+                }
+                catch (Exception _ex) { _clk("sync-threw: " + _ex.Message); Console.WriteLine("냉동변환 제품 동기화 실패: " + _ex); }
+
+                _clk("before-button6");
                 EventArgs args = new EventArgs();
                 button6_Click(sender, args);
+                _clk("after-button6");
 
                 weight_type = "2";
                 textBox13.ReadOnly = false;
@@ -953,6 +1017,7 @@ namespace label_program
                 this.button10.BackColor = Color.YellowGreen;
                 this.button9.BackColor = Color.Gainsboro;
                 textBox13.Focus();
+                _clk("end-os2-block");
 
             }
             else
@@ -1125,8 +1190,11 @@ namespace label_program
                             }
                             else if (type == "3")
                             {
-                                // 부산물 — part_type='byproduct' 만(부산물은 육질등급 무관이라 등급 필터 미적용).
+                                // 부산물 — part_type='byproduct' + 육질등급 정확일치(부산물도 도체 육질등급을 따름).
+                                //   부산물 제품마스터에도 1++(9)/(8)/(7) 변형이 있어(ACC 확인) 정육과 동일하게 전체 등급("1++(9)")으로
+                                //   정확일치한다. (옛 주석의 'plain 1++ 매칭'은 사실과 달라 마블링이 라벨에서 깎이던 버그였음.)
                                 sql += " AND part_type = 'byproduct' ";
+                                if (_gradeNorm != "") { sql += " AND grade_label=@grade "; gradeUsed = true; }
                             }
                             // type "4"(함박) 등: 추가 필터 없음(기존 동작 유지)
                         }
@@ -1502,17 +1570,40 @@ namespace label_program
 
             if (result == DialogResult.Yes)
             {
-
-                if (_serialPort != null && _serialPort.IsOpen)
-                {
-                    _serialPort.Close();
-                    _serialPort.Dispose(); // 시리얼 포트 리소스 해제
-                }
-
-                this.Close();
-                System.Windows.Forms.Application.Exit();
-
+                ShutdownSafely();
+                // 백그라운드 동기화 Task.Run / 시리얼 스레드가 남아 메시지 루프 종료를 막아도 프로세스를 확실히 내린다.
+                //   Application.Exit() 는 멈춘 스레드를 기다리다 '안 꺼지고 멈춤' 날 수 있어 Environment.Exit 로 강제 종료.
+                Environment.Exit(0);
             }
+        }
+
+        /// <summary>종료 전 공용 정리 — 타이머 정지·시리얼 수신 이벤트 해제·포트 닫기. 순서가 중요:
+        /// (1) 플래그로 수신 스레드 선차단 (2) 타이머 정지로 재연결 차단 (3) 이벤트 해제 후 포트 닫기.
+        /// 이벤트를 먼저 떼지 않고 Close() 하면 in-flight Invoke 와 데드락(멈춤)·disposed 접근이 난다.</summary>
+        private void ShutdownSafely()
+        {
+            _appClosing = true;
+            try { scaleWatchTimer?.Stop(); } catch { }
+            try { idleTimer?.Stop(); } catch { }
+            try { idleTimer2?.Stop(); } catch { }
+            try
+            {
+                if (_serialPort != null)
+                {
+                    _serialPort.DataReceived -= SerialPort_DataReceived;
+                    _serialPort.ErrorReceived -= serialPort_ErrorReceived;
+                    if (_serialPort.IsOpen) _serialPort.Close();
+                    _serialPort.Dispose();
+                    _serialPort = null;
+                }
+            }
+            catch (Exception ex) { WriteLog(logFilePath, $"[{DateTime.Now}] 종료 정리 오류(무시) : {ex.Message}"); }
+        }
+
+        /// <summary>창 [X]/닫기 종료 경로 — 종료 버튼과 동일하게 백그라운드 자원을 먼저 정리한 뒤 닫히게 한다.</summary>
+        private void Form1_FormClosing(object sender, FormClosingEventArgs e)
+        {
+            ShutdownSafely();
         }
 
         private void button9_Click(object sender, EventArgs e)
@@ -1522,6 +1613,10 @@ namespace label_program
             textBox13.BackColor = Color.White;
             this.button9.BackColor = Color.YellowGreen;
             this.button10.BackColor = Color.Gainsboro;
+            // 계량 전환 시 정중량에서 입력한 값이 textBox14(인쇄 캡처원)에 남아 그대로 계속 찍히는 문제 방지 —
+            //   즉시 0 으로 비운다(watch 타이머의 초기화와 동일). 저울값은 수신 시 textBox13→textBox14 로 다시 채워진다.
+            textBox13.Text = "0.00";
+            textBox14.Text = "0.00";
             //new_scale_conn();
         }
 
@@ -1845,22 +1940,33 @@ namespace label_program
         {
             string da_date = dateTimePicker1.Value.ToString("yyyy-MM-dd");
 
-            // 마감(ba_dailyend) 체크 — 빠른 로컬 쿼리라 UI 스레드에서 그대로 수행.
-            using (MySqlConnection sqlServerConnection = new MySqlConnection(Conn))
+            // 마감(04 원료육구입) 체크 — 켤 때 받아 적재한 로컬 production_closing 대조(ACC closing_run posted 기반).
+            //   레거시 ba_dailyend 는 더 이상 채워지지 않아(CopyData 폐기) production_closing 으로 교체. 빠른 로컬 쿼리라 UI 스레드에서 수행.
+            //   ★ try/catch 로 감싼다 — 테이블 미생성(스키마 미배포)·조회 오류가 이 핸들러를 터뜨리면 뒤의 set_order(자동 자료수신)가
+            //     아예 안 돌아 날짜를 옮겨도 아무것도 안 뜬다. 마감 체크 실패는 fail-open(미마감 취급)으로 두고 수신은 계속 진행한다.
+            try
             {
-                sqlServerConnection.Open();
-
-                string query = "SELECT da_date from ba_dailyend where da_date = @da and da_cate = '04' ";
-
-                MySqlCommand command = new MySqlCommand(query, sqlServerConnection);
-                command.Parameters.AddWithValue("@da", da_date);
-
-                using (MySqlDataReader reader = command.ExecuteReader())
+                using (MySqlConnection sqlServerConnection = new MySqlConnection(Conn))
                 {
-                    end_check = reader.HasRows ? "end" : "";
-                }
+                    sqlServerConnection.Open();
 
-                sqlServerConnection.Close();
+                    string query = "SELECT closing_date from production_closing where closing_date = @da and category = '04' ";
+
+                    MySqlCommand command = new MySqlCommand(query, sqlServerConnection);
+                    command.Parameters.AddWithValue("@da", da_date);
+
+                    using (MySqlDataReader reader = command.ExecuteReader())
+                    {
+                        end_check = reader.HasRows ? "end" : "";
+                    }
+
+                    sqlServerConnection.Close();
+                }
+            }
+            catch (Exception _endEx)
+            {
+                end_check = ""; // 마감정보 조회 실패 → 미마감 취급(수신/생산 차단 안 함)
+                WriteLog(logFilePath, $"[{DateTime.Now}] 마감체크(production_closing) 오류(무시) : {_endEx.Message}");
             }
 
             // Form3 '자료수신' 등이 클릭 시점의 최신 날짜를 쓸 수 있도록 공유값 갱신.
@@ -1900,6 +2006,9 @@ namespace label_program
         //   컨트롤(dateTimePicker) 을 참조하지 않고 넘겨받은 날짜만 쓴다.
         private void set_order(string prodDateIso)
         {
+            // 날짜 변경 시 백그라운드 동기화 — 시작/완료를 로그로 남겨 '아직 도는 중'인지 진단할 수 있게 한다
+            //   (작업지시서를 너무 빨리 열면 이 동기화 전이라 목록이 빈다 → 완료 로그 시각으로 구분).
+            WriteLog(logFilePath, $"[{DateTime.Now}] set_order 시작 : {prodDateIso}");
             // new_erp: 작업지시 동기화(레거시 erp→local mc_ordermain/ordersub 복사 대체).
             try
             {
@@ -1941,6 +2050,7 @@ namespace label_program
             {
                 WriteLog(logFilePath, $"[{DateTime.Now}] 생산예약 동기화 오류 : {_rvEx.Message}");
             }
+            WriteLog(logFilePath, $"[{DateTime.Now}] set_order 완료 : {prodDateIso}");
             return;
         }
 
@@ -1986,10 +2096,15 @@ namespace label_program
                             textBox14.Text = e.Item.SubItems[4].Text;
                         }
 
-                        textBox15.Text = ds.Tables[0].Rows[0]["co_code"].ToString();
+                        // 업체코드/도체번호 — 변환대상 ACC 동기화분은 counterparty_legacy_code/carcass_no 가 비어있을 수 있다
+                        //   (conversion-products 엔드포인트가 그 두 필드를 안 내려줌). 빈값이면 작업지시 선택 때 채워둔
+                        //   textBox15/18 값을 덮어쓰지 않는다 → 하단 제품 클릭 후 "잘못된 업체코드" 오류 방지.
+                        string _coCode = ds.Tables[0].Rows[0]["co_code"].ToString();
+                        string _prodDnum = ds.Tables[0].Rows[0]["prod_dnum"].ToString();
+                        if (!string.IsNullOrWhiteSpace(_coCode)) textBox15.Text = _coCode;
                         textBox16.Text = e.Item.SubItems[5].Text;
                         textBox17.Text = e.Item.SubItems[7].Text;
-                        textBox18.Text = ds.Tables[0].Rows[0]["prod_dnum"].ToString();
+                        if (!string.IsNullOrWhiteSpace(_prodDnum)) textBox18.Text = _prodDnum;
 
                         textBox9.Text = e.Item.SubItems[2].Text;
                         textBox10.Text = e.Item.SubItems[3].Text;
@@ -2333,8 +2448,11 @@ namespace label_program
                                 try
                                 {
                                     var _repo = new NewErpRepository(ConnectionHelper.GetConnectionString("local"), GlobalVariables.com_type);
+                                    // 누른 제품버튼의 냉동 제품코드(같은 제품의 냉동 변형) — 바코드는 그대로, product_code 만 이걸로 교체.
+                                    //   textBox9 은 UI 컨트롤이라 Task.Run 람다 안에서 읽으면 크로스스레드 오류 → UI 스레드에서 미리 읽어 넘긴다.
+                                    string _newProdCode = textBox9.Text;
                                     // ★ Task.Run(백그라운드) — UI 스레드에서 직접 .GetResult() 하면 데드락(영구 멈춤).
-                                    await Task.Run(() => _repo.ConvertFrozenAsync(barcode));
+                                    await Task.Run(() => _repo.ConvertFrozenAsync(barcode, _newProdCode));
                                 }
                                 catch (Exception _ex) { Console.WriteLine("new_erp 냉동전환 실패: " + _ex); }
 
@@ -2456,11 +2574,10 @@ namespace label_program
                     }
                     else
                     {
-                        string logMessage = $"[{DateTime.Now}] error : 수량 카운트 오류";
-                        // 로그를 파일에 쓰기
+                        // 수량(prod_qty/prop_qty)이 비어 파싱 안 되는 경우(부산물 등 계획수량 미추적) — 초과검사만
+                        //   건너뛰고 발행은 진행한다. (기존: 여기서 조용히 return → 부산물이 알림도 없이 발행 안 되던 버그)
+                        string logMessage = $"[{DateTime.Now}] info : 수량 미추적(부산물 등) — 생산수량 초과검사 건너뜀";
                         WriteLog(logFilePath, logMessage);
-                        return;
-
                     }
                 }
                 catch (Exception ex)
@@ -2628,6 +2745,8 @@ namespace label_program
                                 CounterpartyCode = co_code, // 농가 거래처코드(바코드 co_code 원천) → counterparty_legacy_code
                                 CarcassNo = prod_dnum,      // 도체번호 → carcass_no
                                 ProductionNo = production_no, // 가공번호(PC번호+생산일+순번) → production_no
+                                // 가공구분 — 작업지시 종류(os_type)로 결정: 3=제품변환 / 2=냉동변환 / 4=임가공 / 그 외=자체생산.
+                                ProductionGroup = (os_type == "3" ? "제품변환" : (os_type == "2" ? "냉동변환" : (os_type == "4" ? "임가공" : "자체생산"))),
                                 BGradeFlag = _bGradeFlag, // 하자(B급) → b_grade_flag (레거시 prod_hajaflag)
                                 ProvisionalUnitCost = decimal.TryParse(prod_punitcost, out var _c) ? _c : (decimal?)null,
                                 AgeMonths = _agem > 0 ? _agem : (int?)null
@@ -2991,6 +3110,8 @@ namespace label_program
 
         void serialPort_ErrorReceived(object sender, SerialErrorReceivedEventArgs e)
         {
+            // 종료 중이거나 포트가 이미 정리됐으면(ShutdownSafely 가 _serialPort=null) 재연결 시도 금지 — NRE/멈춤 방지.
+            if (_appClosing || _serialPort == null) return;
             Console.WriteLine("Serial port error received: " + e.EventType);
 
             try
@@ -3051,7 +3172,7 @@ namespace label_program
         {
             // 시리얼 수신은 백그라운드 스레드. 폼이 닫히는 중이거나 핸들이 아직/이미 없으면 form.Invoke 가
             //   ObjectDisposedException/InvalidOperationException 을 던진다 → 처리 전에 안전하게 건너뛴다.
-            if (form == null || form.IsDisposed || !form.IsHandleCreated) return;
+            if (form == null || form._appClosing || form.IsDisposed || !form.IsHandleCreated) return;
 
             string logFilePath = "log.txt"; // 로그 파일 경로
             string logMessage = $"[{DateTime.Now}] low log : {line}";
@@ -3127,8 +3248,13 @@ namespace label_program
             }
             catch (Exception ex)
             {
-                // 예외가 발생했을 때 실행되는 코드 블록
-                // 예외 처리 로직을 여기에 작성합니다.
+                // 종료 레이스: 폼이 닫히는 중/닫힌 뒤 in-flight 수신이 form.Invoke 하다 ObjectDisposedException 이 난다.
+                //   이때 '삭제된 개체(Form1) 접근' 팝업을 백그라운드 스레드에서 띄우면 유령 대화상자/멈춤처럼 보인다 → 종료 중엔 로그만.
+                if (form == null || form._appClosing || form.IsDisposed || !form.IsHandleCreated)
+                {
+                    WriteLog("log.txt", $"[{DateTime.Now}] 종료 중 수신 예외(무시) : {ex.Message}");
+                    return;
+                }
                 System.Windows.Forms.MessageBox.Show("예외가 발생했습니다: " + ex.Message);
             }
 
