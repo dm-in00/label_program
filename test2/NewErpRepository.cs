@@ -609,7 +609,15 @@ namespace label_program
         /// collation 은 production_stock(utf8_general_ci)과 맞춰 조인 시 'Illegal mix of collations' 를 피한다.</summary>
         public async Task SyncCommonLabelsAsync()
         {
-            var list = await ErpApiClient.SyncCommonLabelsAsync(_comType);
+            List<CommonLabelDto> list;
+            try { list = await ErpApiClient.SyncCommonLabelsAsync(_comType); }
+            catch (ErpApiException _ex) when (_ex.StatusCode == 404)
+            {
+                // ACC 가 common-labels 엔드포인트 미배포(C# 가 백엔드보다 앞선 과도기). 전체 RunFullSync 가
+                //   죽어 장비가 안 뜨는 것을 막기 위해 건너뛴다(기존 로컬 common_label_resolved 유지). ACC 배포 후 다음 동기화에 채워짐.
+                RepoLog("SyncCommonLabels: ACC 404(엔드포인트 미배포) — 건너뜀");
+                return;
+            }
             var co = ErpApiClient.ResolveCompanyId(_comType);
             using (var db = Open())
             {
